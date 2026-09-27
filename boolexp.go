@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -204,10 +205,10 @@ func evaluateBoolExp(boolExp string, flattenedSymbols map[string]any) (bool, err
 
 	// True/false constants
 	boolExp = strings.TrimSpace(boolExp)
-	if strings.EqualFold(boolExp, "true") {
+	if boolExp == "true" {
 		return true, nil
 	}
-	if strings.EqualFold(boolExp, "false") {
+	if boolExp == "false" {
 		return false, nil
 	}
 
@@ -343,11 +344,11 @@ func validateOperand(v string) error {
 		return nil
 	}
 	// Number
-	if _, err := strconv.ParseFloat(v, 64); err == nil {
+	if _, ok := parseNumber(v); ok {
 		return nil
 	}
 	// Boolean
-	if _, err := strconv.ParseBool(v); err == nil {
+	if isBoolLiteral(v) {
 		return nil
 	}
 	// Identifier (e.g. foo, foo.bar)
@@ -382,15 +383,24 @@ func asNumber(x any) (num, bool) {
 	}
 }
 
-// parseNumber reads a numeric literal, preferring an exact integer.
+// parseNumber reads a numeric literal, preferring an exact integer. Only finite numbers are literals:
+// strconv.ParseFloat also accepts "inf", "infinity" and "nan", which would otherwise shadow an absent
+// symbol of that name, and which no JSON-decoded symbol can ever equal.
 func parseNumber(s string) (num, bool) {
 	if i, err := strconv.ParseInt(s, 10, 64); err == nil {
 		return num{i: i, isInt: true}, true
 	}
-	if f, err := strconv.ParseFloat(s, 64); err == nil {
+	if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsInf(f, 0) && !math.IsNaN(f) {
 		return num{f: f}, true
 	}
 	return num{}, false
+}
+
+// isBoolLiteral reports whether s is a boolean literal. Only the exact spellings "true" and "false" are:
+// strconv.ParseBool also accepts "t", "T", "TRUE", "True" and their false twins, which would otherwise
+// shadow an absent symbol of that name.
+func isBoolLiteral(s string) bool {
+	return s == "true" || s == "false"
 }
 
 func (n num) float() float64 {
@@ -519,8 +529,8 @@ func evalValue(v string, symbols map[string]any) any {
 		return n.f
 	}
 	// Boolean
-	if b, err := strconv.ParseBool(v); err == nil {
-		return b
+	if isBoolLiteral(v) {
+		return v == "true"
 	}
 	return nil
 }

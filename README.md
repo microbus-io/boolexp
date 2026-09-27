@@ -8,6 +8,7 @@ Syntax:
 - Regexp operators `=~` and `!~`
 - Parentheses `(` and `)`
 - Constants `true` and `false`
+- Number literals such as `5`, `-2.5` or `1e3`
 - Dot notation `symbol.property`
 - Quotation of string literals using `'`, `"` or `` ` ``
 

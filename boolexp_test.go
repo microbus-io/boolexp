@@ -156,7 +156,6 @@ func TestSyntax(t *testing.T) {
 
 	tcTrue := []string{
 		"true",
-		"(TRUE)",
 		"( ( true )) ",
 		"true || false",
 		"false || true",
@@ -233,7 +232,6 @@ func TestSyntax(t *testing.T) {
 
 	tcFalse := []string{
 		"false",
-		"(FALSE)",
 		"( ( false )) ",
 		"false || false",
 		"false && true",
@@ -331,6 +329,56 @@ func TestSyntax(t *testing.T) {
 
 	_, err := Eval("true", nil) // Nil symbols
 	assert.NoError(err)
+}
+
+func TestLiteralSpellings(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	// Only "true", "false" and finite numbers are literals. Every other spelling that strconv accepts is
+	// an identifier, so an absent symbol by that name reads as absent rather than as a constant.
+	names := []string{"t", "T", "f", "F", "TRUE", "True", "FALSE", "False", "inf", "Inf", "infinity", "nan", "NaN"}
+	for _, name := range names {
+		assert.NoError(Validate(name), name)
+		assert.NoError(Validate(name+"==1"), name)
+
+		b, err := Eval(name, map[string]any{})
+		if assert.NoError(err, name) {
+			assert.False(b, name)
+		}
+		b, err = Eval("!"+name, map[string]any{})
+		if assert.NoError(err, name) {
+			assert.True(b, name)
+		}
+		b, err = Eval(name+"==nil", map[string]any{})
+		if assert.NoError(err, name) {
+			assert.True(b, name)
+		}
+
+		// A symbol by that name is read like any other.
+		b, err = Eval(name+"==7", map[string]any{name: 7})
+		if assert.NoError(err, name) {
+			assert.True(b, name)
+		}
+		b, err = Eval(name, map[string]any{name: false})
+		if assert.NoError(err, name) {
+			assert.False(b, name)
+		}
+	}
+
+	// A finite number compares as before; a would-be infinity literal no longer matches every number.
+	b, err := Eval("x<inf", map[string]any{"x": 5})
+	if assert.NoError(err) {
+		assert.False(b)
+	}
+	b, err = Eval("x<1e308", map[string]any{"x": 5})
+	if assert.NoError(err) {
+		assert.True(b)
+	}
+	b, err = Eval("x==-2.5e-3", map[string]any{"x": -0.0025})
+	if assert.NoError(err) {
+		assert.True(b)
+	}
 }
 
 func TestSymbols(t *testing.T) {
