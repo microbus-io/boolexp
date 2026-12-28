@@ -18,7 +18,6 @@ limitations under the License.
 package boolexp
 
 import (
-	"bytes"
 	jsonv1 "encoding/json"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -30,12 +29,8 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-var (
-	// marshalOptions writes a time.Duration as nanoseconds. It has no representation in JSON otherwise.
-	marshalOptions = jsonv1.FormatDurationAsNano(true)
-	// unmarshalOptions decodes numbers without the default rounding to a float64.
-	unmarshalOptions = json.WithUnmarshalers(json.UnmarshalFromFunc(unmarshalNumber))
-)
+// marshalOptions writes a time.Duration as nanoseconds. It has no representation in JSON otherwise.
+var marshalOptions = jsonv1.FormatDurationAsNano(true)
 
 // maxNesting limits the nesting of maps and lists in symbols, which may contain themselves. The symbols are the first.
 const maxNesting = 1024
@@ -96,21 +91,20 @@ func Validate(boolExp string) (err error) {
 // Normalize converts symbols, a map or a struct, into the map[string]any that expressions evaluate against. Lists in
 // it are []any and objects are map[string]any.
 //
-// A value is encoded to JSON and decoded with the defaults of encoding/json/v2, except that:
-//   - A number is an int64 if it is an integer that fits, or else a float64. An integer in the range of an
-//     int64 is therefore exact. A number beyond the range of a float64 is a [jsontext.Value] of its literal.
-//   - A [time.Duration] is an integer of nanoseconds.
+// A value is encoded to JSON and decoded with the defaults of encoding/json/v2, except that a [time.Duration] is a number
+// of nanoseconds. Every number is a float64, so an integer beyond 2^53 may round to one of its neighbors: use a string for
+// an ID that can be as large. A number beyond the range of a float64 is an error.
 //
 // The list or object of a nil slice or a nil map is empty, not nil, and is false in an expression. A []byte or
 // [N]byte is not a list but a base64 string, which is empty for a nil []byte. A value that cannot be encoded, such as
 // a []string with a string of invalid UTF-8, is an error. So are symbols that contain themselves, or that nest maps and
 // lists over 1024 deep.
 //
-// In a map[string]any or []any, a value that is already as described above, or a [encoding/json.Number], is kept as it
-// is, without a check for invalid UTF-8. Only the others are encoded, each on its own, so that no value depends on
-// another. A map[string]any with nothing to encode is returned itself, and otherwise a copy: Normalize does not modify
-// symbols. A caller evaluating several expressions against one symbol set can call Normalize once and pass the result
-// to every call to Eval.
+// In a map[string]any or []any, a value that is already as described above is kept as it is, without a check for
+// invalid UTF-8. Only the others are encoded, each on its own, so that no value depends on another. A map[string]any
+// with nothing to encode is returned itself, and otherwise a copy: Normalize does not modify symbols. A caller
+// evaluating several expressions against one symbol set can call Normalize once and pass the result to every call to
+// Eval.
 func Normalize(symbols any) (map[string]any, error) {
 	if m, ok := symbols.(map[string]any); ok {
 		if isNormalized(m) {
@@ -173,7 +167,9 @@ func normalizeValue(v any, depth int) (normalized any, changed bool, err error) 
 		}
 		return result, changed, nil
 	case int: // As the conversion would, but faster
-		return int64(vv), true, nil
+		return float64(vv), true, nil
+	case int64:
+		return float64(vv), true, nil
 	default:
 		if isNormalized(v) {
 			return v, false, nil
@@ -195,7 +191,7 @@ func convert(v any, result any) error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(j, result, unmarshalOptions)
+	return json.Unmarshal(j, result)
 }
 
 // within returns the error of converting a value with the key or the position that holds the value added to its
@@ -219,29 +215,6 @@ func within(err error, token string) error {
 	}
 }
 
-// unmarshalNumber decodes a number into an int64 (an integer literal that fits) or a float64 (anything
-// else). A number too large for even a float64 is kept as a jsontext.Value of its literal. Values other than
-// numbers are left to the default decoding, which calls back here for each element of a list or an object.
-func unmarshalNumber(dec *jsontext.Decoder, v *any) error {
-	if dec.PeekKind() != '0' {
-		return stderrors.ErrUnsupported
-	}
-	literal, err := dec.ReadValue()
-	if err != nil {
-		return err // Not traced, so that the decoder recognizes its own errors
-	}
-	n, ok := parseNumber(string(literal))
-	switch {
-	case !ok:
-		*v = literal.Clone() // The decoder reuses the buffer
-	case n.isInt:
-		*v = n.i
-	default:
-		*v = n.f
-	}
-	return nil
-}
-
 // isNormalized reports whether v is already in the shape that Normalize produces, so that it can be kept as it is.
 func isNormalized(v any) bool {
 	return isNormalizedAt(v, 0)
@@ -250,14 +223,8 @@ func isNormalized(v any) bool {
 // isNormalizedAt is isNormalized for a value that is within depth maps and lists. It is false past maxNesting.
 func isNormalizedAt(v any, depth int) bool {
 	switch vv := v.(type) {
-	case nil, bool, string, int64, float64, jsonv1.Number:
+	case nil, bool, string, float64:
 		return true
-	case jsontext.Value:
-		// Only a number beyond float64's range is kept. Anything else has yet to be decoded.
-		if _, ok := parseNumber(string(bytes.TrimSpace(vv))); ok {
-			return false
-		}
-		return vv.Kind() == '0' && vv.IsValid()
 	case map[string]any:
 		if depth >= maxNesting {
 			return false

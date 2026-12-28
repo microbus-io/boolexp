@@ -17,12 +17,7 @@ limitations under the License.
 package boolexp
 
 import (
-	"bytes"
-	"cmp"
-	jsonv1 "encoding/json"
-	"encoding/json/jsontext"
 	"math"
-	"math/big"
 	"regexp"
 	"strconv"
 	"strings"
@@ -30,15 +25,13 @@ import (
 	"github.com/microbus-io/errors"
 )
 
-// decimalRegexp matches a decimal number.
-var decimalRegexp = regexp.MustCompile(`^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$`)
+// maxNumber is the limit of a number in an expression. A float64 holds every integer below it, but rounds some of those
+// above it to their neighbors, so that an ID would be equal to another.
+const maxNumber = 1 << 53
 
-// Limits on a number in an expression that is an integer, or that a float64 rounds to one. They are beyond the exponent
-// and the digits of any float64.
-const (
-	maxExponent = 400
-	maxDigits   = 1024
-)
+// notDecimal are the characters of what strconv.ParseFloat accepts other than decimal numbers: infinity, NaN, hexadecimal
+// numbers and underscores.
+const notDecimal = "nNxX_"
 
 // operator is what a node of the tree does.
 type operator int
@@ -71,7 +64,7 @@ const (
 type node struct {
 	op          operator
 	left, right *node
-	value       any            // The value of a literal: nil, bool, string, int64 or float64
+	value       any            // The value of a literal: nil, bool, string or float64
 	path        []segment      // The path of a symbol
 	re          *regexp.Regexp // The compiled right side of =~ and !~, if it is a string literal
 }
@@ -132,11 +125,11 @@ func (n *node) eval(symbols map[string]any) (any, error) {
 	case opLen:
 		switch v := lookup(symbols, n.path).(type) {
 		case nil:
-			return int64(0), nil
+			return 0.0, nil
 		case []any:
-			return int64(len(v)), nil
+			return float64(len(v)), nil
 		case map[string]any:
-			return int64(len(v)), nil
+			return float64(len(v)), nil
 		default:
 			return nil, nil
 		}
@@ -234,7 +227,7 @@ func lookup(symbols map[string]any, path []segment) any {
 
 // containsText returns true if the list has an element that text spells: a string, a number or a boolean.
 func containsText(list []any, text string) bool {
-	var textNum num
+	var textNum float64
 	textIsNum, textParsed := false, false // Text is parsed only if the list has a number
 	for _, e := range list {
 		switch v := e.(type) {
@@ -246,151 +239,23 @@ func containsText(list []any, text string) bool {
 			if strconv.FormatBool(v) == text {
 				return true
 			}
-		default:
-			if n, ok := asNumber(e); ok {
-				if !textParsed {
-					textNum, textIsNum = parseLiteral(text)
-					textParsed = true
-				}
-				if textIsNum && n.eq(textNum) {
-					return true
-				}
-				continue
+		case float64:
+			if !textParsed {
+				textNum, textIsNum = parseLiteral(text)
+				textParsed = true
 			}
-			// A number beyond float64's range is matched by its literal
-			switch literal := e.(type) {
-			case jsontext.Value:
-				if string(bytes.TrimSpace(literal)) == text {
-					return true
-				}
-			case jsonv1.Number:
-				if literal.String() == text {
-					return true
-				}
+			if textIsNum && v == textNum {
+				return true
 			}
 		}
 	}
 	return false
 }
 
-// num is a numeric operand: an int64 or a float64. Numbers compare by their exact values, also one of each kind.
-// Converting an integer to a float64 to compare them would round one beyond 2^53, such as a 64-bit database key or a
-// Snowflake id, onto its neighbors.
-type num struct {
-	i     int64
-	f     float64
-	isInt bool
-}
-
-// asNumber reports whether x is a number, and reads it exactly.
-func asNumber(x any) (num, bool) {
-	switch v := x.(type) {
-	case int64:
-		return num{i: v, isInt: true}, true
-	case float64:
-		return num{f: v}, true
-	case jsonv1.Number: // in a map that the caller decoded with UseNumber
-		return parseNumber(v.String())
-	case jsontext.Value: // beyond float64's range
-		return parseNumber(string(v))
-	default:
-		return num{}, false
-	}
-}
-
-// parseNumber reads a numeric literal, preferring an exact integer. Only finite numbers are literals:
-// strconv.ParseFloat also accepts "inf", "infinity" and "nan", which would otherwise shadow an absent
-// symbol of that name, and which no JSON-decoded symbol can ever equal.
-func parseNumber(s string) (num, bool) {
-	if i, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return num{i: i, isInt: true}, true
-	}
-	if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsInf(f, 0) && !math.IsNaN(f) {
-		return num{f: f}, true
-	}
-	return num{}, false
-}
-
-// parseLiteral reads a decimal number in an expression, exactly or not at all. Any integer that fits is an int64, also if
-// it is spelled as 5.0 or 1e3. A number that a float64 rounds to an integer in the range of an int64 is not accepted,
-// such as 9007199254740991.1, since it would be equal to an integer that it is not.
-func parseLiteral(s string) (num, bool) {
-	n, ok := parseNumber(s)
-	if !ok || n.isInt {
-		return n, ok
-	}
-	if !decimalRegexp.MatchString(s) {
-		return num{}, false // ParseFloat also accepts hexadecimal numbers and underscores
-	}
-	if n.f != math.Trunc(n.f) {
-		return n, true
-	}
-	// The float64 is an integer. Check whether the literal is, within limits that keep the arithmetic small.
-	if _, exponent, ok := strings.Cut(strings.ToLower(s), "e"); ok {
-		if exp, err := strconv.Atoi(exponent); err != nil || exp < -maxExponent || exp > maxExponent {
-			return num{}, false
-		}
-	}
-	if len(s) > maxDigits {
-		return num{}, false
-	}
-	exact, ok := new(big.Rat).SetString(s)
-	if !ok || !exact.IsInt() {
-		return num{}, false
-	}
-	if exact.Num().IsInt64() {
-		return num{i: exact.Num().Int64(), isInt: true}, true
-	}
-	return n, n.f < -1<<63 || n.f >= 1<<63 // -9223372036854775809 rounds into the range of an int64
-}
-
-func (n num) eq(m num) bool {
-	switch {
-	case n.isInt && m.isInt:
-		return n.i == m.i
-	case n.isInt:
-		return compareIntFloat(n.i, m.f) == 0 && !math.IsNaN(m.f)
-	case m.isInt:
-		return compareIntFloat(m.i, n.f) == 0 && !math.IsNaN(n.f)
-	default:
-		return n.f == m.f
-	}
-}
-
-func (n num) lt(m num) bool {
-	switch {
-	case n.isInt && m.isInt:
-		return n.i < m.i
-	case n.isInt:
-		return compareIntFloat(n.i, m.f) < 0 && !math.IsNaN(m.f)
-	case m.isInt:
-		return compareIntFloat(m.i, n.f) > 0 && !math.IsNaN(n.f)
-	default:
-		return n.f < m.f
-	}
-}
-
-// compareIntFloat compares the exact values of i and f, which is not a NaN: it is negative if i<f, zero if i==f and
-// positive if i>f.
-func compareIntFloat(i int64, f float64) int {
-	if f >= 1<<63 {
-		return -1
-	}
-	if f < -1<<63 {
-		return 1
-	}
-	whole := math.Trunc(f) // Fits an int64
-	if c := cmp.Compare(i, int64(whole)); c != 0 {
-		return c
-	}
-	return cmp.Compare(whole, f)
-}
-
-func (n num) zero() bool {
-	if n.isInt {
-		return n.i == 0
-	}
-	return n.f == 0
+// parseLiteral reads a decimal number in an expression. One that is not below maxNumber is not accepted.
+func parseLiteral(s string) (float64, bool) {
+	f, err := strconv.ParseFloat(s, 64)
+	return f, err == nil && math.Abs(f) < maxNumber && !strings.ContainsAny(s, notDecimal)
 }
 
 // empty returns true if x is nil, the zero value for its type, or a list or an object with no elements.
@@ -398,10 +263,9 @@ func empty(x any) bool {
 	if x == nil {
 		return true
 	}
-	if n, ok := asNumber(x); ok {
-		return n.zero()
-	}
 	switch v := x.(type) {
+	case float64:
+		return v == 0
 	case string:
 		return v == ""
 	case bool:
@@ -417,13 +281,12 @@ func empty(x any) bool {
 
 // eq returns true if x and y are of the same type and x==y.
 func eq(x any, y any) bool {
-	if nx, ok := asNumber(x); ok {
-		ny, ok := asNumber(y)
-		return ok && nx.eq(ny)
-	}
 	switch v := x.(type) {
 	case nil:
 		return y == nil // A nil list or object is not nil here, but the same as an empty one
+	case float64:
+		yf, ok := y.(float64)
+		return ok && v == yf
 	case string:
 		ys, ok := y.(string)
 		return ok && v == ys
@@ -437,14 +300,14 @@ func eq(x any, y any) bool {
 
 // lt returns true if x and y are of the same type and x<y.
 func lt(x any, y any) bool {
-	if nx, ok := asNumber(x); ok {
-		ny, ok := asNumber(y)
-		return ok && nx.lt(ny)
-	}
-	xs, ok := x.(string)
-	if !ok {
+	switch v := x.(type) {
+	case float64:
+		yf, ok := y.(float64)
+		return ok && v < yf
+	case string:
+		ys, ok := y.(string)
+		return ok && v < ys
+	default:
 		return false
 	}
-	ys, ok := y.(string)
-	return ok && xs < ys
 }

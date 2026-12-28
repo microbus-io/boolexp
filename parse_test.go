@@ -18,10 +18,6 @@ package boolexp
 
 import (
 	"encoding/json"
-	"math"
-	"math/big"
-	"math/rand/v2"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -41,7 +37,7 @@ func TestParse_Tree(t *testing.T) {
 	assert.Equal(opAnd, e.root.left.op)
 	assert.Equal(opEQ, e.root.left.left.op)
 	assert.Equal(opPath, e.root.left.left.left.op)
-	assert.Equal(any(int64(5)), e.root.left.left.right.value)
+	assert.Equal(any(float64(5)), e.root.left.left.right.value)
 	assert.Equal(opEQ, e.root.left.right.op)
 	assert.Equal(opPath, e.root.right.op)
 	checkEval(t, map[string]any{"x": 5, "c": 8}, []evalCase{
@@ -123,7 +119,7 @@ func TestContains(t *testing.T) {
 
 	checkEval(t, map[string]any{
 		"roles":  []any{"admin", "read:orders", "5"},
-		"nums":   []any{5, 2.5, json.Number("3.0"), 856049323422744577},
+		"nums":   []any{5, 2.5, json.Number("3.0")},
 		"mixed":  []any{nil, true, []any{"x"}, map[string]any{"k": "x"}},
 		"role":   "admin",
 		"other":  "guest",
@@ -139,7 +135,6 @@ func TestContains(t *testing.T) {
 		// Elements compare as with ==
 		{"roles->5", false}, {"roles->'5'", true}, {"nums->5", true}, {"nums->'5'", false}, {"nums->5.0", true},
 		{"nums->3", true}, {"nums->2.5", true}, {"nums->-5", false},
-		{"nums->856049323422744577", true}, {"nums->856049323422744578", false},
 		{"mixed->true", true}, {"mixed->false", false}, {"mixed->'x'", false},
 		// An absent symbol is in no list
 		{"mixed->none", false}, {"roles->none", false},
@@ -155,28 +150,18 @@ func TestContains_Dotted(t *testing.T) {
 	t.Parallel()
 
 	symbols := map[string]any{
-		"ids":   []any{json.Number("3.0"), "4", "a.b", true, nil, json.Number("1e400")},
+		"ids":   []any{json.Number("3.0"), "4", "a.b", true, nil},
 		"roles": []any{"admin", "len"},
 	}
 	cases := []evalCase{
 		{"ids.3", true}, {"ids.3.0", true}, {"ids.4", true}, {"ids.4.0", false}, {"ids.a.b", true}, {"ids.a", false},
-		{"ids.true", true}, {"ids.false", false}, {"ids.nil", false}, {"ids.1e400", true}, {"ids.5", false},
+		{"ids.true", true}, {"ids.false", false}, {"ids.nil", false}, {"ids.1e400", false}, {"ids.5", false},
 		{"ids['4']", false}, {"roles.admin==true", true}, {"roles.guest==nil", true}, {"!roles.guest", true},
 		{"roles.len", true}, {"roles.admin.x", false},
 	}
 	checkEval(t, symbols, cases)
 	symbols["unrelated"] = 5
 	checkEval(t, symbols, cases)
-
-	// Neighbors of 2^53 round to the same float64
-	checkEval(t, map[string]any{"ids": []any{int64(9007199254740993)}, "floats": []any{float64(9007199254740992)}}, []evalCase{
-		{"ids.9007199254740993", true}, {"ids.9007199254740992", false},
-		{"ids.9007199254740992.0", false}, {"ids.9007199254740993.0", true},
-		{"floats.9007199254740993", false}, {"floats.9007199254740992", true}, {"floats.9007199254740992.0", true},
-	})
-	checkEval(t, map[string]any{"ids": []any{int64(9007199254740991)}}, []evalCase{
-		{"ids.9007199254740991.0", true}, {"ids.9007199254740990.0", false}, {"ids.9007199254740991.1", false},
-	})
 }
 
 func TestLen(t *testing.T) {
@@ -288,8 +273,8 @@ func TestParse_Errors(t *testing.T) {
 		"a.", ".a", "a..b", "a. b", "a .b", "a.[0]", "a.'b'",
 		"a[", "a[]", "a[0", "a['b'", "a['b", "a[b]", "a[-1]", "a[1.5]", "a[0 1]", "a [0]", "[0]", "[0].a", "[]", "a[99999999999999999999]",
 		"len(", "len()", "len(a", "len('a')", "len(5)", "len(true)", "len(a==b)", "len((a))", "len(len(a))", "len(a,b)", "len (a)", "size(a)",
-		"'a", "'a\"", "a=='b", "'a'b'", "x==1e400", "x<-1e400", "1e400", "x==9007199254740991.1", "x==3.00000000000000000001", "x==1e-400", "x==-9223372036854775809", "x==-9223372036854775809.0", "x==1.5e-9223372036854775808", "x==1.5e-2147483648",
-		"0x1p3", "x==0x1.4p+2", "x==0x20000000000001p0", "x==1_000", "x==9_007_199_254_740_993.0", "x==1e-99999999999999999999", "-", "+", "-a", "--5", "5-3", "+inf", "a+b", "a@b", "\u00e9", "a\x00",
+		"'a", "'a\"", "a=='b", "'a'b'", "x==1e400", "x<-1e400", "1e400", "x==9007199254740992", "x==-9007199254740992", "x==9007199254740993.0", "x==9007199254740991.9", "x==1e16",
+		"0x1p3", "x==0x1.4p+2", "x==0x20000000000001p0", "x==1_000", "x==9_007_199_254_740_993.0", "-", "+", "-a", "--5", "5-3", "+inf", "a+b", "a@b", "\u00e9", "a\x00",
 	} {
 		_, err := Parse(expr)
 		assert.Error(err, "%q", expr)
@@ -299,118 +284,23 @@ func TestParse_Errors(t *testing.T) {
 	}
 }
 
-// An integer and a fractional number compare by their exact values.
-func TestCompareIntFloat(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-
-	check := func(i int64, f float64) {
-		want := new(big.Float).SetInt64(i).Cmp(big.NewFloat(f))
-		x, y := num{i: i, isInt: true}, num{f: f}
-		assert.Equal(want, compareIntFloat(i, f), "%d %g", i, f)
-		assert.Equal(want == 0, x.eq(y) && y.eq(x), "%d %g", i, f)
-		assert.Equal(want < 0, x.lt(y), "%d %g", i, f)
-		assert.Equal(want > 0, y.lt(x), "%d %g", i, f)
-	}
-	ints := []int64{0, 1, -1, 1 << 53, 1<<53 + 1, 1<<53 - 1, -1<<53 - 1, math.MaxInt64, math.MaxInt64 - 1, math.MinInt64, math.MinInt64 + 1}
-	for _, i := range ints {
-		f := float64(i)
-		for _, g := range []float64{f, f + 0.5, f - 0.5, -f, math.Nextafter(f, math.Inf(1)), math.Nextafter(f, math.Inf(-1)), 1e300, -1e300, math.Inf(1), math.Inf(-1), 0.1} {
-			check(i, g)
-		}
-	}
-	r := rand.New(rand.NewPCG(1, 2))
-	for range 100000 {
-		i := int64(r.Uint64()) >> r.IntN(64)
-		check(i, float64(i+int64(r.IntN(5)-2)))
-		check(i, math.Float64frombits(r.Uint64()&^(1<<62))) // Finite
-	}
-	x, nan := num{i: 0, isInt: true}, num{f: math.NaN()}
-	assert.False(x.eq(nan) || nan.eq(x) || x.lt(nan) || nan.lt(x))
-}
-
 func TestParseLiteral(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 
-	for text, want := range map[string]num{
-		"5": {i: 5, isInt: true}, "5.0": {i: 5, isInt: true}, "5.": {i: 5, isInt: true}, "+5.00": {i: 5, isInt: true},
-		"-5.0": {i: -5, isInt: true}, "1e3": {i: 1000, isInt: true}, "1.5E+1": {i: 15, isInt: true}, "1200e-2": {i: 12, isInt: true},
-		"0.0": {isInt: true}, "-0.0": {isInt: true}, "0e400": {isInt: true}, "0e-400": {isInt: true},
-		"9007199254740993.0": {i: 9007199254740993, isInt: true}, "9.223372036854775807e18": {i: math.MaxInt64, isInt: true},
-		"-9223372036854775808.0": {i: math.MinInt64, isInt: true},
-		"9223372036854775808":    {f: 1 << 63}, "1e19": {f: 1e19}, "1e300": {f: 1e300}, "2.5": {f: 2.5}, ".5": {f: 0.5}, "1e-3": {f: 0.001},
-		"-9223372036854775808": {i: math.MinInt64, isInt: true}, "-9223372036854777856": {f: -9223372036854777856},
+	for text, want := range map[string]float64{
+		"5": 5, "5.0": 5, "5.": 5, "+5.00": 5, "-5.0": -5, "1e3": 1000, "1.5E+1": 15, "1200e-2": 12, "2.5": 2.5, ".5": 0.5,
+		"1e-3": 0.001, "0": 0, "0e400": 0, "1e-400": 0, "9007199254740991": 1<<53 - 1, "-9007199254740991.0": -(1<<53 - 1),
 	} {
-		n, ok := parseLiteral(text)
+		f, ok := parseLiteral(text)
 		assert.True(ok, text)
-		assert.Equal(want, n, text)
+		assert.Equal(want, f, text)
 	}
-	for _, text := range []string{"9007199254740991.1", "3.00000000000000000001", "1e-400", "1e-99999999999999999999", "1e400", "x", "0e401", "0e-401", "0e-99999999999999999999", "1." + strings.Repeat("0", maxDigits), "-9223372036854775809", "1.5e-9223372036854775808",
-		"1.5e9223372036854775807", "0x1p3", "0x20000000000001p0", "9_007_199_254_740_993.0"} {
+	for _, text := range []string{
+		"9007199254740992", "-9007199254740992", "9007199254740993", "9223372036854775807", "1e16", "1e400", "-1e400",
+		"", "x", "inf", "nan", "0x1p3", "1_000",
+	} {
 		_, ok := parseLiteral(text)
 		assert.False(ok, text)
 	}
-}
-
-// A literal that is accepted has its exact value if it is an integer, and otherwise is not equal to any integer.
-func TestParseLiteral_Exact(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-
-	r := rand.New(rand.NewPCG(3, 4))
-	anchors := []uint64{0, 1, 10, 1 << 53, 1<<63 - 1, 1 << 63, math.MaxUint64 - 5}
-	for range 100000 {
-		text := strconv.FormatUint(anchors[r.IntN(len(anchors))]+r.Uint64N(5), 10)
-		if r.IntN(2) == 0 {
-			text = strconv.FormatUint(r.Uint64()>>r.IntN(64), 10)
-		}
-		exp := 0
-		if r.IntN(2) == 0 { // Move the point
-			at := r.IntN(len(text) + 1)
-			exp = len(text) - at
-			text = text[:at] + "." + text[at:]
-		}
-		text += strings.Repeat("0", r.IntN(3))
-		if !strings.Contains(text, ".") && r.IntN(2) == 0 {
-			text += "." + []string{"", "0", "1", "00000000000000000001"}[r.IntN(4)]
-		}
-		if r.IntN(3) > 0 {
-			text += "e" + strconv.Itoa(exp+r.IntN(5)-2)
-		}
-		if r.IntN(2) == 0 {
-			text = "-" + text
-		}
-		exact, ok := new(big.Rat).SetString(text)
-		if !assert.True(ok, text) {
-			return
-		}
-		fits := exact.IsInt() && exact.Num().IsInt64()
-		n, ok := parseLiteral(text)
-		assert.Equal(fits, ok && n.isInt, text)
-		if fits {
-			assert.Equal(exact.Num().Int64(), n.i, text)
-		} else if ok {
-			assert.True(n.f != math.Trunc(n.f) || n.f < -1<<63 || n.f >= 1<<63, text)
-		}
-	}
-}
-
-func TestExactNumbers(t *testing.T) {
-	t.Parallel()
-
-	symbols := map[string]any{
-		"id": int64(9007199254740993), "f": float64(9007199254740992), "ids": []any{int64(9007199254740993)},
-		"fs": []any{float64(9007199254740992)}, "n": 3.0, "h": 2.5,
-	}
-	cases := []evalCase{
-		{"id==9007199254740993", true}, {"id==9007199254740993.0", true}, {"id==9007199254740992.0", false},
-		{"id>9007199254740992.0", true}, {"id<=9007199254740992.0", false}, {"id==f", false}, {"id>f", true}, {"f<id", true},
-		{"ids->9007199254740993.0", true}, {"ids->9007199254740992.0", false}, {"ids->f", false},
-		{"f==9007199254740992", true}, {"f==9007199254740993", false}, {"fs.9007199254740992", true}, {"fs->9007199254740992", true},
-		{"fs.9007199254740993", false}, {"n==3", true}, {"n==3.0", true}, {"n>=2.5", true}, {"h>2", true}, {"h<3", true}, {"h==2", false},
-	}
-	checkEval(t, symbols, cases)
-	symbols["unrelated"] = 5
-	checkEval(t, symbols, cases)
 }

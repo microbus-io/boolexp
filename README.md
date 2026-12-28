@@ -63,7 +63,7 @@ isTrue, err := expr.Eval(object)
 - Length `len(symbol)` of a list or an object: `len(roles)>=2`. It is 0 for a symbol that is absent, and `nil` for one of any other type
 - Parentheses `(` and `)`, nested up to 64 deep. Use them to negate a comparison: `!(roles->'admin')`
 - Constants `true`, `false` and `nil`. An absent symbol is `nil`
-- Decimal number literals such as `5`, `-2.5` or `1e3`. One that a `float64` rounds to an integer in the range of an `int64`, such as `9007199254740991.1`, or that is beyond the range of a `float64`, such as `1e400`, is an error
+- Decimal number literals such as `5`, `-2.5` or `1e3`. One of 2^53 (9007199254740992) or more, or of -2^53 or less, is an error, since a `float64` may round it: use a string for a large ID
 - String literals in `'`, `"` or `` ` ``. There are no escapes: a string that contains one kind of quote is written in another
 
 A symbol on its own is true unless it is absent, `nil`, `false`, zero, or an empty string, list or object.
@@ -76,40 +76,40 @@ Symbols are referred to by path:
 
 Quote a name in an expression only if it is a string: `roles->admin` looks for the value of the symbol `admin`.
 
-`roles.admin` is an older notation for `roles->'admin'`. It matches the text of an element, so `ids.5` is true for both `5` and `"5"`. Prefer `->`.
+`roles.admin` is an older notation for `roles->'admin'`. It matches the text of an element, so `ids.5` is true for both `5` and `"5"`. A number of 2^53 or more matches only a string. Prefer `->`.
 
 ## Values
 
-Symbols other than plain strings, numbers, booleans, `map[string]any` and `[]any` are encoded to JSON and decoded again with the defaults of `encoding/json/v2`, which determine what an expression sees:
+Symbols other than plain strings, `float64` numbers, booleans, `map[string]any` and `[]any` are encoded to JSON and decoded again with the defaults of `encoding/json/v2`, which determine what an expression sees:
 
-- An integer in the range of an `int64` is exact, so that two such IDs never compare equal by rounding. Any other number is read as a `float64`, and compares with an integer by its exact value. That includes a `uint64` above `math.MaxInt64`, which may round when it is read. A number beyond the range of a `float64`, such as `1e400`, keeps its literal as a `jsontext.Value`, but does not compare as a number: `x>5` and `x==x` are false for it.
+- Every number is a `float64`, which holds integers exactly only up to 2^53. Larger ones, such as Snowflake IDs, may round to one of their neighbors, so that `id==other` can be true for two different IDs. Keep such an ID in a string: `id=='1234567890123456789'`. A number beyond the range of a `float64`, such as `1e400`, makes `Eval` return an error.
 - An empty list or object is false, and so is a nil slice or map: use `roles` or `!roles` to check for one. A nil slice (other than a `[]byte`) or map is an empty list or object rather than `nil`, so `roles==nil` is false for it.
 - `omitempty` omits a field whose JSON value is `""`, `null`, `[]` or `{}`. A zero number or `false` is present, so `n==0` and `f==false` are true for it. Use `omitzero` to omit those.
-- A `time.Duration` is an integer of nanoseconds. A condition spells it out: `timeout>60000000000` is true if `timeout` is over a minute.
+- A `time.Duration` is a number of nanoseconds, which is exact up to 104 days. A condition spells it out: `timeout>60000000000` is true if `timeout` is over a minute.
 - A `[]byte` or `[N]byte` is a base64 string, not a list of numbers. That of a nil `[]byte` is empty, so `data==''` is true for it.
 - A value that cannot be encoded makes `Eval` return an error. Examples are a struct whose fields are all unexported, and a string of invalid UTF-8 in a struct or a `[]string`. A plain string in a `map[string]any` or `[]any` is not encoded, nor checked.
 - Symbols that nest maps and lists over 1024 deep, or that contain themselves, make `Eval` return an error.
 
-A `map[string]any` with nothing to encode is evaluated as is, which is the fastest. To evaluate several expressions against the same symbols, call `Normalize` once and pass its result to each `Eval`.
+A `map[string]any` whose numbers are all `float64`, with nothing else to encode, is evaluated as is, which is the fastest. To evaluate several expressions against the same symbols, call `Normalize` once and pass its result to each `Eval`.
 
 ## Benchmark
 
-Evaluating a parsed expression against a normalized map takes about 233 nanoseconds and allocates no memory. The expression of the benchmark has five conditions, including a nested property and a list lookup:
+Evaluating a parsed expression against a normalized map takes about 219 nanoseconds and allocates no memory. The expression of the benchmark has five conditions, including a nested property and a list lookup:
 
 ```
-id==1234567890123456789 && name=='widget' && active && nested.a==1 && tags.b
+id==1234567890 && name=='widget' && active && nested.a==1 && tags.b
 ```
 
 | Operation | Symbols | Time | Memory | Allocations |
 |---|---|---:|---:|---:|
-| `expr.Eval` | Normalized map | 233 ns | 0 B | 0 |
-| `expr.Eval` | Map with some values to convert | 1,531 ns | 986 B | 18 |
-| `expr.Eval` | Struct | 3,057 ns | 1,282 B | 30 |
-| `boolexp.Parse` | | 825 ns | 1,680 B | 25 |
-| `boolexp.Eval` | Normalized map | 1,048 ns | 1,680 B | 25 |
-| `boolexp.Eval` | Struct | 3,977 ns | 2,966 B | 55 |
+| `expr.Eval` | Normalized map | 219 ns | 0 B | 0 |
+| `expr.Eval` | Map with some values to convert | 1,010 ns | 922 B | 15 |
+| `expr.Eval` | Struct | 1,939 ns | 1,121 B | 20 |
+| `boolexp.Parse` | | 818 ns | 1,688 B | 26 |
+| `boolexp.Eval` | Normalized map | 1,055 ns | 1,688 B | 26 |
+| `boolexp.Eval` | Struct | 2,903 ns | 2,814 B | 46 |
 
-A normalized map is the result of `Normalize`, or any `map[string]any` with nothing to encode, such as decoded JSON. For the best performance, parse an expression once and keep the `Expr`.
+A normalized map is the result of `Normalize`, or any `map[string]any` whose numbers are all `float64` and that has nothing else to encode, such as decoded JSON. For the best performance, parse an expression once and keep the `Expr`.
 
 These are the medians of 5 runs on an Apple M1 Pro with Go 1.27.5. To run the benchmark:
 

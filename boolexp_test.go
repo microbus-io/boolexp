@@ -31,9 +31,7 @@ import (
 	"github.com/microbus-io/testarossa"
 )
 
-// Normalize converts arrays and maps to []any / map[string]any, and numbers to int64 or float64 -
-// following the JSON LITERAL, not the Go type: float32(1.0) marshals to "1" and comes back an int64. That
-// is invisible to an expression - all numbers compare as one type - and is what keeps a 64-bit id exact.
+// Normalize converts arrays and maps to []any / map[string]any, and numbers to float64.
 func TestNormalize(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -54,12 +52,12 @@ func TestNormalize(t *testing.T) {
 	})
 	assert.NoError(err)
 	assert.Equal(map[string]any{
-		"arr_int":    []any{int64(1), int64(2), int64(3)},
+		"arr_int":    []any{float64(1), float64(2), float64(3)},
 		"arr_string": []any{"x", "y", "z"},
-		"arr_float":  []any{int64(1), 2.5, 3.33},
-		"map_int":    map[string]any{"a": int64(1), "b": int64(2), "c": int64(3)},
+		"arr_float":  []any{float64(1), 2.5, 3.33},
+		"map_int":    map[string]any{"a": float64(1), "b": float64(2), "c": float64(3)},
 		"map_string": map[string]any{"a": "A", "b": "B", "c": "C"},
-		"map_float":  map[string]any{"a": int64(1), "b": 2.5, "c": 3.33},
+		"map_float":  map[string]any{"a": float64(1), "b": 2.5, "c": 3.33},
 	}, out)
 }
 
@@ -69,7 +67,7 @@ func TestNormalize_NoOpReturnsSameMap(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 
-	m := map[string]any{"a": int64(1)}
+	m := map[string]any{"a": float64(1)}
 	out, err := Normalize(m)
 	assert.NoError(err)
 	m["b"] = "added later"
@@ -84,7 +82,7 @@ func TestNormalize_Independent(t *testing.T) {
 	type obj struct{ A []int }
 	values := []any{
 		nil, true, "s", "a\xff", 5, int64(5), uint64(math.MaxUint64), 2.5, 3.0, float64(1000000000000000128), 1e300, float32(3.33),
-		json.Number("3.0"), json.Number("9007199254740993"), json.Number("1e400"), jsontext.Value("3.0"), jsontext.Value(" 1e400"),
+		json.Number("3.0"), json.Number("9007199254740993"), jsontext.Value("3.0"),
 		jsontext.Value(`{"a":[1]}`), time.Second, []byte("x"), [2]byte{1, 2}, []string(nil), []any(nil), map[string]any(nil),
 		[]any{}, []any{1, 3.0, json.Number("3.0")}, map[string]any{"a": []any{1, "a\xff"}, "b": json.Number("1e2")}, obj{A: []int{1}},
 	}
@@ -103,12 +101,6 @@ func TestNormalize_Independent(t *testing.T) {
 			assert.Equal(map[string]any{"v": v, "o": other, "l": []any{v, other}, "m": map[string]any{"v": v, "o": other}}, in)
 		}
 	}
-
-	symbols := map[string]any{"ids": []any{float64(1000000000000000128)}}
-	cases := []evalCase{{"ids.1000000000000000128.0", true}, {"ids.1000000000000000128", true}, {"ids.1000000000000000100", false}}
-	checkEval(t, symbols, cases)
-	symbols["unrelated"] = 5
-	checkEval(t, symbols, cases)
 }
 
 func TestArray(t *testing.T) {
@@ -378,7 +370,7 @@ func TestLiteralSpellings(t *testing.T) {
 	if assert.NoError(err) {
 		assert.False(b)
 	}
-	b, err = Eval("x<1e308", map[string]any{"x": 5})
+	b, err = Eval("x<1e15", map[string]any{"x": 5})
 	if assert.NoError(err) {
 		assert.True(b)
 	}
@@ -468,36 +460,46 @@ func FuzzTerminates(f *testing.F) {
 	})
 }
 
-// Numbers are compared exactly, not through a float64 - which holds integers only up to 2^53, so
-// neighboring 64-bit identifiers collapse onto the same value and two DIFFERENT ids compare equal.
-// Integers and fractional numbers still compare as one type, so an expression need not know how a
-// number happened to be spelled.
-func TestNumericPrecision(t *testing.T) {
+// Numbers are float64. A symbol beyond 2^53 rounds, but a literal is an error rather than equal to its neighbors.
+func TestLargeNumbers(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 
-	// Two distinct Snowflake-scale ids, 1 apart: the same float64 rounds both to ...768.
 	const id = 1234567890123456789
 	const neighbor = 1234567890123456788
-	assert.Equal(float64(id), float64(neighbor)) // the trap, stated outright
+	assert.Equal(float64(id), float64(neighbor))
 
-	symbols := map[string]any{"id": int64(id), "other": int64(neighbor)}
+	type obj struct {
+		ID    int64   `json:"id"`
+		Other int64   `json:"other"`
+		Text  string  `json:"text"`
+		Max   int64   `json:"max"`
+		IDs   []int64 `json:"ids"`
+	}
+	symbols := obj{ID: id, Other: neighbor, Text: "1234567890123456789", Max: 1<<53 - 1, IDs: []int64{id}}
+	checkEval(t, symbols, []evalCase{
+		{"id==other", true}, {"id>other", false}, {"id>5", true}, {"id", true},
+		{"text=='1234567890123456789'", true}, {"text=='1234567890123456788'", false},
+		{"max==9007199254740991", true}, {"max==9007199254740990", false}, {"max>9007199254740990", true},
+		// The dotted notation finds a large number only as a string
+		{"ids.1234567890123456789", false}, {"ids.1234567890123456788", false},
+	})
+	checkEval(t, map[string]any{"ids": []string{"1234567890123456789"}}, []evalCase{
+		{"ids.1234567890123456789", true}, {"ids.1234567890123456788", false}, {"ids->'1234567890123456789'", true},
+	})
+	for _, expr := range []string{"id==1234567890123456789", "id!=1234567890123456789", "ids->1234567890123456789"} {
+		_, err := Eval(expr, symbols)
+		if assert.Error(err, expr) {
+			assert.Contains(err.Error(), "use a string")
+		}
+	}
 
-	// Symbol vs literal: the literal side is parsed exactly too, or the comparison rounds there instead.
-	v, err := Eval("id==1234567890123456789", symbols)
-	assert.Expect(err, nil, v, true)
-	v, err = Eval("id==1234567890123456788", symbols)
-	assert.Expect(err, nil, v, false)
-
-	// Symbol vs symbol.
-	v, err = Eval("id==other", symbols)
-	assert.Expect(err, nil, v, false)
-	v, err = Eval("id>other", symbols)
-	assert.Expect(err, nil, v, true)
-
-	// Ordering is exact at full width, not at float64 resolution.
-	v, err = Eval("id>1234567890123456788 && id<1234567890123456790", symbols)
-	assert.Expect(err, nil, v, true)
+	// Beyond the range of a float64
+	huge := new(big.Int).Exp(big.NewInt(10), big.NewInt(400), nil)
+	for _, v := range []any{huge, json.Number("1e400"), jsontext.Value("1e400"), []json.Number{"-1e400"}} {
+		_, err := Normalize(map[string]any{"v": v})
+		assert.Error(err, "%#v", v)
+	}
 }
 
 func TestIsNormalized(t *testing.T) {
@@ -508,18 +510,14 @@ func TestIsNormalized(t *testing.T) {
 		nil,
 		true,
 		"hello",
-		int64(5),
+		float64(5),
 		float64(5.5),
-		json.Number("99999999999999999999999999999999"), // beyond an int64's range
-		json.Number("1e400"),                            // beyond even float64's range
-		jsontext.Value("1e400"),
-		jsontext.Value(" 1e400 "),
 		map[string]any{},
 		[]any{},
 		map[string]any(nil),
 		[]any(nil),
-		map[string]any{"a": int64(1), "b": []any{"x", float64(2.5), nil}},
-		[]any{map[string]any{"a": int64(1)}, []any{int64(2)}},
+		map[string]any{"a": float64(1), "b": []any{"x", float64(2.5), nil}},
+		[]any{map[string]any{"a": float64(1)}, []any{float64(2)}},
 	}
 	for _, tc := range tcTrue {
 		assert.True(isNormalized(tc), "%#v", tc)
@@ -527,6 +525,8 @@ func TestIsNormalized(t *testing.T) {
 
 	tcFalse := []any{
 		5,
+		int64(5),
+		json.Number("5"),
 		int32(5),
 		float32(5),
 		uint(5),
@@ -537,12 +537,8 @@ func TestIsNormalized(t *testing.T) {
 		map[string]any{"a": []any{"x", 5}},
 		[]any{map[string]any{"a": 5}},
 		map[string]any{"a": map[string]any{"b": 5}},
-		// Only a bare number beyond float64's range is a leaf
 		jsontext.Value("5"),
-		jsontext.Value("3.0"),
 		jsontext.Value(nil),
-		jsontext.Value(" 5"),
-		jsontext.Value("5x"),
 		jsontext.Value(`"s"`),
 		jsontext.Value("null"),
 		jsontext.Value(`{"a":1}`),
@@ -560,10 +556,10 @@ func TestNormalize_FastPathMatchesSlowPath(t *testing.T) {
 
 	normalized := map[string]any{
 		"str":    "hello",
-		"num":    int64(5),
+		"num":    float64(5),
 		"frac":   2.5,
-		"nested": map[string]any{"a": int64(1), "b": "B"},
-		"arr":    []any{"x", int64(2)},
+		"nested": map[string]any{"a": float64(1), "b": "B"},
+		"arr":    []any{"x", float64(2)},
 	}
 	raw := map[string]any{
 		"str":    "hello",
@@ -585,10 +581,10 @@ func TestNormalize_FastPathMatchesSlowPath(t *testing.T) {
 
 	assert.Equal(map[string]any{
 		"str":    "hello",
-		"num":    int64(5),
+		"num":    float64(5),
 		"frac":   2.5,
-		"nested": map[string]any{"a": int64(1), "b": int64(2)},
-		"arr":    []any{"x", int64(2)},
+		"nested": map[string]any{"a": float64(1), "b": float64(2)},
+		"arr":    []any{"x", float64(2)},
 	}, slow)
 }
 
@@ -597,7 +593,7 @@ func TestEval_PreDecodedMapReused(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 
-	const id = 1234567890123456789
+	const id = 1234567890
 	type obj struct {
 		ID     int64    `json:"id"`
 		Name   string   `json:"name"`
@@ -612,8 +608,8 @@ func TestEval_PreDecodedMapReused(t *testing.T) {
 		expr string
 		want bool
 	}{
-		{"id==1234567890123456789", true},
-		{"id==1234567890123456788", false},
+		{"id==1234567890", true},
+		{"id==1234567891", false},
 		{"name=='widget'", true},
 		{"active", true},
 		{"tags.a", true},
@@ -626,16 +622,16 @@ func TestEval_PreDecodedMapReused(t *testing.T) {
 }
 
 // An integer symbol and a fractional literal (and vice versa) are one number domain: a comparison must
-// not gate on whether the value arrived as an int64 or a float64.
+// not gate on whether the value arrived as an integer or a float.
 func TestMixedIntAndFloatComparison(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 
 	symbols := map[string]any{
-		"qty":   3,    // int -> int64
+		"qty":   3,    // int -> float64
 		"score": 88.5, // float64
-		"zero":  0,    // int64 zero, for the existence/empty path
-		"ratio": 2.0,  // marshals to "2" -> int64: JSON has one number type
+		"zero":  0,    // zero, for the existence/empty path
+		"ratio": 2.0,  // marshals to "2": JSON has one number type
 	}
 
 	for _, exp := range []string{
@@ -671,99 +667,6 @@ func checkEval(t *testing.T, symbols any, cases []evalCase) {
 	}
 }
 
-// Integers stay exact wherever they are in the tree. The two ids round to the same float64.
-func TestNormalize_ExactIntegers(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-
-	const id = 856049323422744577
-	const neighbor = 856049323422744578
-	assert.Equal(float64(id), float64(neighbor))
-
-	type obj struct {
-		ID     int64            `json:"id"`
-		Other  int64            `json:"other"`
-		Nested map[string]int64 `json:"nested"`
-		IDs    []int64          `json:"ids"`
-		Deep   []map[string]any `json:"deep"`
-	}
-	symbols := obj{
-		ID:     id,
-		Other:  neighbor,
-		Nested: map[string]int64{"id": id},
-		IDs:    []int64{id},
-		Deep:   []map[string]any{{"ids": []int64{id}}},
-	}
-	out, err := Normalize(symbols)
-	assert.NoError(err)
-	assert.Equal(map[string]any{
-		"id":     int64(id),
-		"other":  int64(neighbor),
-		"nested": map[string]any{"id": int64(id)},
-		"ids":    []any{int64(id)},
-		"deep":   []any{map[string]any{"ids": []any{int64(id)}}},
-	}, out)
-
-	cases := []evalCase{
-		{"id==856049323422744577", true},
-		{"id==856049323422744578", false},
-		{"id==other", false},
-		{"id<other", true},
-		{"nested.id==856049323422744577", true},
-		{"nested.id==856049323422744578", false},
-		{"ids.856049323422744577", true},
-		{"ids.856049323422744578", false},
-	}
-	checkEval(t, symbols, cases)
-
-	// The caller decoded with UseNumber: with and without a value to convert next to them.
-	decoded := map[string]any{
-		"id":     json.Number("856049323422744577"),
-		"other":  json.Number("856049323422744578"),
-		"nested": map[string]any{"id": json.Number("856049323422744577")},
-		"ids":    []any{json.Number("856049323422744577")},
-	}
-	assert.True(isNormalized(decoded))
-	checkEval(t, decoded, cases)
-	decoded["n"] = 5
-	assert.False(isNormalized(decoded))
-	checkEval(t, decoded, cases)
-}
-
-// A number beyond the range of a float64 keeps its literal. It is not empty, but it is not equal to, less than
-// or greater than any other value.
-func TestNormalize_BeyondFloat64(t *testing.T) {
-	t.Parallel()
-	assert := testarossa.For(t)
-
-	huge := new(big.Int).Exp(big.NewInt(10), big.NewInt(400), nil)
-	out, err := Normalize(map[string]any{
-		"big":  huge,
-		"num":  json.Number("1e400"),
-		"list": []json.Number{"-1e400", "2e400"}, // Two, to detect a literal that shares the decoder's buffer
-	})
-	assert.NoError(err)
-	assert.Equal(map[string]any{
-		"big":  jsontext.Value(huge.String()),
-		"num":  json.Number("1e400"), // Kept
-		"list": []any{jsontext.Value("-1e400"), jsontext.Value("2e400")},
-	}, out)
-	assert.True(isNormalized(out))
-
-	cases := []evalCase{
-		{"x", true},
-		{"!x", false},
-		{"x!=5", true},
-		{"x==5", false},
-		{"x>5", false},
-		{"x<5", false},
-		{"x==x", false},
-	}
-	checkEval(t, map[string]any{"x": huge}, cases)
-	checkEval(t, map[string]any{"x": json.Number("1e400")}, cases)
-	checkEval(t, map[string]any{"x": jsontext.Value("1e400")}, cases)
-}
-
 func TestNormalize_RawValues(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -778,8 +681,8 @@ func TestNormalize_RawValues(t *testing.T) {
 	assert.NoError(err)
 	assert.Equal(map[string]any{
 		"f":      float64(3),
-		"n":      int64(5),
-		"nested": map[string]any{"a": int64(1)},
+		"n":      float64(5),
+		"nested": map[string]any{"a": float64(1)},
 		"roles":  []any{"admin"},
 	}, out)
 	checkEval(t, symbols, []evalCase{
@@ -817,8 +720,7 @@ func TestDuration(t *testing.T) {
 		{"timeout>60000000000", true},
 		{"timeout==120000000000", true},
 		{"timeout>'1m'", false},
-		{"max==9223372036854775807", true},
-		{"max==9223372036854775806", false},
+		{"max>120000000000", true},
 		{"ptr==1000000000", true},
 		{"byDur.5==7", true},
 		{"list.1000000000", true},
@@ -872,12 +774,12 @@ func TestEval_UnrelatedSymbol(t *testing.T) {
 	t.Parallel()
 
 	symbols := map[string]any{
-		"ids": []any{jsontext.Value("3.0"), jsontext.Value("1e2"), jsontext.Value("1e400"), 2.0},
+		"ids": []any{jsontext.Value("3.0"), jsontext.Value("1e2"), 2.0},
 		"l1":  []any(nil), "l2": []any(nil),
 		"m1": map[string]any(nil), "m2": map[string]any(nil),
 	}
 	cases := []evalCase{
-		{"ids.3", true}, {"ids.100", true}, {"ids.1e400", true}, {"ids.2", true}, {"ids.4", false},
+		{"ids.3", true}, {"ids.100", true}, {"ids.2", true}, {"ids.4", false},
 		// Lists and objects do not compare, not even empty ones
 		{"l1==l2", false}, {"l1!=l2", true}, {"m1==m2", false}, {"m1!=m2", true},
 		{"l1==nil", false}, {"m1==nil", false}, {"l1", false}, {"m1", false},
@@ -912,13 +814,6 @@ func TestEval_NilCollections(t *testing.T) {
 		})
 	}
 
-	// Whitespace around a number that keeps its literal makes no difference either.
-	for _, literal := range []string{"1e400", " 1e400", "1e400\n"} {
-		symbols := map[string]any{"ids": ids, "huge": []any{jsontext.Value(literal)}}
-		cases := []evalCase{{"ids.3.0", true}, {"ids.3", true}, {"huge.1e400", true}}
-		checkEval(t, symbols, cases)
-	}
-
 	// The result of Normalize is normalized.
 	for _, symbols := range []any{nil, map[string]any(nil), map[string]string(nil), map[string][]int{"a": nil}} {
 		out, err := Normalize(symbols)
@@ -947,7 +842,7 @@ func TestOmitEmpty(t *testing.T) {
 	}
 	out, err := Normalize(obj{L: []int{}, M: map[string]int{}})
 	assert.NoError(err)
-	assert.Equal(map[string]any{"n": int64(0), "f": false}, out)
+	assert.Equal(map[string]any{"n": float64(0), "f": false}, out)
 
 	checkEval(t, obj{}, []evalCase{
 		{"n==0", true}, {"f==false", true}, {"n", false}, {"f", false},
@@ -1018,7 +913,7 @@ func TestNormalize_Cycles(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
 
-	plain := map[string]any{"a": int64(1)}
+	plain := map[string]any{"a": float64(1)}
 	plain["m"] = plain
 	mixed := []any{5, nil}
 	mixed[1] = mixed
@@ -1041,7 +936,7 @@ func TestNormalize_Cycles(t *testing.T) {
 		}
 		return m
 	}
-	for _, leaf := range []any{int64(5), 5} {
+	for _, leaf := range []any{float64(5), 5} {
 		_, err := Normalize(nested(maxNesting-1, leaf))
 		assert.NoError(err)
 		_, err = Normalize(nested(maxNesting, leaf))
@@ -1098,7 +993,7 @@ func TestNormalize_Cycles(t *testing.T) {
 	shared := []any{5}
 	out, err := Normalize(map[string]any{"a": shared, "b": []any{shared, shared}})
 	assert.NoError(err)
-	assert.Equal(map[string]any{"a": []any{int64(5)}, "b": []any{[]any{int64(5)}, []any{int64(5)}}}, out)
+	assert.Equal(map[string]any{"a": []any{float64(5)}, "b": []any{[]any{float64(5)}, []any{float64(5)}}}, out)
 }
 
 // An error names the location of the value.
@@ -1168,7 +1063,7 @@ func TestNilSymbols(t *testing.T) {
 	assert.Error(err)
 }
 
-const benchExpr = "id==1234567890123456789 && name=='widget' && active && nested.a==1 && tags.b"
+const benchExpr = "id==1234567890 && name=='widget' && active && nested.a==1 && tags.b"
 
 type benchNested struct {
 	A int    `json:"a"`
@@ -1185,14 +1080,14 @@ type benchObj struct {
 
 var (
 	benchMap = map[string]any{
-		"id":     int64(1234567890123456789),
+		"id":     float64(1234567890),
 		"name":   "widget",
 		"active": true,
-		"nested": map[string]any{"a": int64(1), "b": "B"},
+		"nested": map[string]any{"a": float64(1), "b": "B"},
 		"tags":   []any{"a", "b", "c"},
 	}
 	benchStruct = benchObj{
-		ID:     1234567890123456789,
+		ID:     1234567890,
 		Name:   "widget",
 		Active: true,
 		Nested: benchNested{A: 1, B: "B"},
@@ -1232,7 +1127,7 @@ func BenchmarkParse(b *testing.B) {
 // Only the values that need it are converted.
 func BenchmarkExpr_MixedMap(b *testing.B) {
 	benchmarkExpr(b, map[string]any{
-		"id":     int64(1234567890123456789),
+		"id":     float64(1234567890),
 		"name":   "widget",
 		"active": true,
 		"nested": map[string]any{"a": 1, "b": "B"},

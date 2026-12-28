@@ -221,17 +221,15 @@ func (p *parser) parseNumber() (*node, error) {
 		}
 	}
 	text := p.s[p.i:j]
-	if n, ok := parseLiteral(text); ok {
+	if f, ok := parseLiteral(text); ok {
 		p.i = j
-		if n.isInt {
-			return &node{op: opLiteral, value: n.i}, nil
-		}
-		return &node{op: opLiteral, value: n.f}, nil
+		return &node{op: opLiteral, value: f}, nil
 	}
-	if _, err := strconv.ParseFloat(text, 64); err == nil {
-		return nil, errors.New("number '%s' is not a decimal, or a float64 cannot hold it", text)
-	} else if stderrors.Is(err, strconv.ErrRange) {
-		return nil, errors.New("number '%s' is out of range", text)
+	if _, err := strconv.ParseFloat(text, 64); err == nil || stderrors.Is(err, strconv.ErrRange) {
+		if strings.ContainsAny(text, notDecimal) {
+			return nil, errors.New("number '%s' is not a decimal", text)
+		}
+		return nil, errors.New("number '%s' is too large, use a string for an ID of 2^53 or more", text)
 	}
 	if !isDigit(p.s[p.i]) {
 		return nil, p.unexpected()
