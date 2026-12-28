@@ -494,6 +494,18 @@ func TestLargeNumbers(t *testing.T) {
 		}
 	}
 
+	// A literal with more digits than a float64 holds rounds
+	checkEval(t, map[string]any{"max": 1<<53 - 1, "ids": []int64{1<<53 - 1}}, []evalCase{
+		{"max==9007199254740991.1", true}, {"ids.9007199254740991.1", true}, {"ids.9007199254740990.1", false},
+	})
+
+	// An empty json.Number is encoded as 0
+	checkEval(t, map[string]any{"x": json.Number(""), "unset": nil}, []evalCase{
+		{"x==0", true}, {"x", false}, {"x==nil", false}, {"unset==0", false}, {"unset==nil", true},
+	})
+	_, err := Normalize(map[string]any{"x": json.Number("abc")})
+	assert.Error(err)
+
 	// Beyond the range of a float64
 	huge := new(big.Int).Exp(big.NewInt(10), big.NewInt(400), nil)
 	for _, v := range []any{huge, json.Number("1e400"), jsontext.Value("1e400"), []json.Number{"-1e400"}} {
