@@ -18,7 +18,10 @@ package boolexp
 
 import (
 	"bytes"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	stderrors "errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -31,6 +34,11 @@ import (
 
 var (
 	identifierRegexp = regexp.MustCompile(`^\w+(\.\w+)*$`)
+
+	// marshalOptions writes a time.Duration as nanoseconds. It has no representation in JSON otherwise.
+	marshalOptions = jsonv1.FormatDurationAsNano(true)
+	// unmarshalOptions decodes numbers without the default rounding to a float64.
+	unmarshalOptions = json.WithUnmarshalers(json.UnmarshalFromFunc(unmarshalNumber))
 )
 
 // Eval evaluates a boolean expression against a set of key-value pairs which can be provided as a map or a struct.
@@ -49,32 +57,58 @@ func Validate(boolExp string) (err error) {
 	return errors.Trace(err)
 }
 
-// Normalize decodes symbols into the map[string]any shape Eval evaluates against: numbers keep their
-// exact integer value where possible instead of always becoming a float64, and arrays and maps normalize
-// to []any and map[string]any. It is a no-op - returns symbols unchanged - when symbols is already in
-// this shape.
+// Normalize converts symbols, a map or a struct, into the map[string]any that Eval evaluates against.
+// It encodes them to JSON and decodes the result with the defaults of encoding/json/v2, except that:
+//   - A number is an int64 if it is an integer that fits, or else a float64. An integer in the range of an
+//     int64 is therefore exact. A number beyond the range of a float64 is a [jsontext.Value] of its literal.
+//   - A [time.Duration] is an integer of nanoseconds.
 //
-// Eval calls Normalize on every call, so passing it an already-normalized map skips the normalization
-// there too. A caller evaluating several expressions against one symbol set can call Normalize once and
-// reuse the result across every Eval call, paying the decode cost once instead of once per call.
+// Lists are []any and objects are map[string]any. Those of a nil slice or a nil map are empty, not nil.
+// An empty list or object is false in an expression. A []byte or [N]byte is not a list but a base64 string,
+// which is empty for a nil []byte.
+//
+// Symbols that cannot be encoded, such as a string of invalid UTF-8, are an error.
+//
+// A map[string]any that holds only values of the types above, or a [encoding/json.Number], is already
+// normalized. It is returned as is, without a copy or a check of its strings. In it, a nil []any or
+// map[string]any evaluates the same as an empty one. A caller evaluating several expressions against one
+// symbol set can therefore call Normalize once and pass the result to every call to Eval.
 func Normalize(symbols any) (map[string]any, error) {
 	if m, ok := symbols.(map[string]any); ok && isNormalized(m) {
 		return m, nil
 	}
-	// UseNumber avoids the default float64 decode, which loses precision above 2^53 and would collapse
-	// two different 64-bit ids onto the same value.
-	j, err := json.Marshal(symbols)
+	j, err := json.Marshal(symbols, marshalOptions)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	dec := json.NewDecoder(bytes.NewReader(j))
-	dec.UseNumber()
 	var mappedSymbols map[string]any
-	if err := dec.Decode(&mappedSymbols); err != nil {
+	if err := json.Unmarshal(j, &mappedSymbols, unmarshalOptions); err != nil {
 		return nil, errors.Trace(err)
 	}
-	normalizeNumbers(mappedSymbols)
 	return mappedSymbols, nil
+}
+
+// unmarshalNumber decodes a number into an int64 (an integer literal that fits) or a float64 (anything
+// else). A number too large for even a float64 is kept as a jsontext.Value of its literal. Values other than
+// numbers are left to the default decoding, which calls back here for each element of a list or an object.
+func unmarshalNumber(dec *jsontext.Decoder, v *any) error {
+	if dec.PeekKind() != '0' {
+		return stderrors.ErrUnsupported
+	}
+	literal, err := dec.ReadValue()
+	if err != nil {
+		return err // Not traced, so that the decoder recognizes its own errors
+	}
+	n, ok := parseNumber(string(literal))
+	switch {
+	case !ok:
+		*v = literal.Clone() // The decoder reuses the buffer
+	case n.isInt:
+		*v = n.i
+	default:
+		*v = n.f
+	}
+	return nil
 }
 
 // flattenSymbolsMap flattens an already-normalized symbols map into a shallow dot-notated map.
@@ -89,6 +123,9 @@ func flattenSymbolsMap(mappedSymbols map[string]any) map[string]any {
 				flatten(vv, prefix+k+".")
 			case []any:
 				for _, a := range vv {
+					if literal, ok := a.(jsontext.Value); ok {
+						a = string(bytes.TrimSpace(literal))
+					}
 					flattenedSymbols[fmt.Sprintf("%s%s.%v", prefix, k, a)] = true
 				}
 			default:
@@ -104,8 +141,15 @@ func flattenSymbolsMap(mappedSymbols map[string]any) map[string]any {
 // re-marshaling and re-decoding it.
 func isNormalized(v any) bool {
 	switch vv := v.(type) {
-	case nil, bool, string, int64, float64, json.Number:
+	case nil, bool, string, int64, float64, jsonv1.Number:
 		return true
+	case jsontext.Value:
+		// Only a number beyond float64's range is a leaf. Anything else has yet to be decoded, including a
+		// smaller number: a list is looked up by the text of its elements, and that of 3.0 is not 3.
+		if _, ok := parseNumber(string(bytes.TrimSpace(vv))); ok {
+			return false
+		}
+		return vv.Kind() == '0' && vv.IsValid()
 	case map[string]any:
 		for _, e := range vv {
 			if !isNormalized(e) {
@@ -123,31 +167,6 @@ func isNormalized(v any) bool {
 	default:
 		return false
 	}
-}
-
-// normalizeNumbers replaces every json.Number in a decoded tree with an int64 (an integer literal that
-// fits) or a float64 (anything else), in place. A number too large for even a float64 is left as a
-// json.Number rather than rounded to infinity; asNumber still reads it.
-func normalizeNumbers(v any) any {
-	switch t := v.(type) {
-	case json.Number:
-		if n, ok := parseNumber(t.String()); ok {
-			if n.isInt {
-				return n.i
-			}
-			return n.f
-		}
-		return t
-	case map[string]any:
-		for k, e := range t {
-			t[k] = normalizeNumbers(e)
-		}
-	case []any:
-		for i, e := range t {
-			t[i] = normalizeNumbers(e)
-		}
-	}
-	return v
 }
 
 // evaluateBoolExp evaluates the boolean expressing, assuming that the input symbols have been flattened and normalized.
@@ -312,7 +331,7 @@ func evaluateBoolExp(boolExp string, flattenedSymbols map[string]any) (bool, err
 	}
 	// Existence
 	v := evalValue(boolExp, flattenedSymbols)
-	if isNil(v) {
+	if v == nil {
 		// Verify it's an identifier x.y.z
 		matched := identifierRegexp.MatchString(boolExp)
 		if !matched {
@@ -376,8 +395,10 @@ func asNumber(x any) (num, bool) {
 		return num{i: v, isInt: true}, true
 	case float64:
 		return num{f: v}, true
-	case json.Number: // beyond float64's range, so normalizeNumbers kept the literal
+	case jsonv1.Number: // in a map that the caller decoded with UseNumber
 		return parseNumber(v.String())
+	case jsontext.Value: // beyond float64's range
+		return parseNumber(string(v))
 	default:
 		return num{}, false
 	}
@@ -443,9 +464,9 @@ func sameType(x any, y any) bool {
 	return reflect.TypeOf(x) == reflect.TypeOf(y)
 }
 
-// empty returns true if x is nil or the zero value for its type.
+// empty returns true if x is nil, the zero value for its type, or a list or an object with no elements.
 func empty(x any) bool {
-	if isNil(x) {
+	if x == nil {
 		return true
 	}
 	if n, ok := asNumber(x); ok {
@@ -456,6 +477,10 @@ func empty(x any) bool {
 		return v == ""
 	case bool:
 		return !v
+	case []any:
+		return len(v) == 0
+	case map[string]any:
+		return len(v) == 0
 	default:
 		return false
 	}
@@ -470,7 +495,7 @@ func eq(x any, y any) bool {
 	if reflect.TypeOf(x) != reflect.TypeOf(y) {
 		return false
 	}
-	if isNil(x) && isNil(y) {
+	if x == nil && y == nil { // A nil list or object is not nil here, but the same as an empty one
 		return true
 	}
 	switch v := x.(type) {
@@ -533,10 +558,4 @@ func evalValue(v string, symbols map[string]any) any {
 		return v == "true"
 	}
 	return nil
-}
-
-// isNil returns true if x is nil or an interface holding nil.
-func isNil(x any) bool {
-	defer func() { recover() }()
-	return x == nil || reflect.ValueOf(x).IsNil()
 }

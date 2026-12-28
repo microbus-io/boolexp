@@ -18,6 +18,9 @@ package boolexp
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
+	"math"
+	"math/big"
 	"strings"
 	"testing"
 	"time"
@@ -422,7 +425,7 @@ func TestSymbols(t *testing.T) {
 	assert.False(v)
 }
 
-// FuzzTerminates asserts Validate and Eval always RETURN on arbitrary input — they must never hang.
+// FuzzTerminates asserts Validate and Eval always RETURN on arbitrary input - they must never hang.
 // It guards termination directly (the property), rather than pre-validating syntax (which would have
 // to re-implement the parser's quote-aware paren tracking and could diverge from it). A malformed
 // expression must come back as an error, never as an infinite loop: boolexp evaluates author-supplied
@@ -500,9 +503,14 @@ func TestIsNormalized(t *testing.T) {
 		"hello",
 		int64(5),
 		float64(5.5),
-		json.Number("99999999999999999999999999999999"), // beyond even float64's range
+		json.Number("99999999999999999999999999999999"), // beyond an int64's range
+		json.Number("1e400"),                            // beyond even float64's range
+		jsontext.Value("1e400"),
+		jsontext.Value(" 1e400 "),
 		map[string]any{},
 		[]any{},
+		map[string]any(nil),
+		[]any(nil),
 		map[string]any{"a": int64(1), "b": []any{"x", float64(2.5), nil}},
 		[]any{map[string]any{"a": int64(1)}, []any{int64(2)}},
 	}
@@ -522,6 +530,16 @@ func TestIsNormalized(t *testing.T) {
 		map[string]any{"a": []any{"x", 5}},
 		[]any{map[string]any{"a": 5}},
 		map[string]any{"a": map[string]any{"b": 5}},
+		// Only a bare number beyond float64's range is a leaf
+		jsontext.Value("5"),
+		jsontext.Value("3.0"),
+		jsontext.Value(nil),
+		jsontext.Value(" 5"),
+		jsontext.Value("5x"),
+		jsontext.Value(`"s"`),
+		jsontext.Value("null"),
+		jsontext.Value(`{"a":1}`),
+		jsontext.Value("[1]"),
 	}
 	for _, tc := range tcFalse {
 		assert.False(isNormalized(tc), "%#v", tc)
@@ -627,6 +645,381 @@ func TestMixedIntAndFloatComparison(t *testing.T) {
 	// A number and a non-number are still different types.
 	v, err := Eval("qty=='3'", symbols)
 	assert.Expect(err, nil, v, false)
+}
+
+// evalCase is an expression and its expected value.
+type evalCase struct {
+	expr string
+	want bool
+}
+
+func checkEval(t *testing.T, symbols any, cases []evalCase) {
+	t.Helper()
+	assert := testarossa.For(t)
+	for _, tc := range cases {
+		v, err := Eval(tc.expr, symbols)
+		if assert.NoError(err, tc.expr) {
+			assert.Equal(tc.want, v, tc.expr)
+		}
+	}
+}
+
+// Integers stay exact wherever they are in the tree. The two ids round to the same float64.
+func TestNormalize_ExactIntegers(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	const id = 856049323422744577
+	const neighbor = 856049323422744578
+	assert.Equal(float64(id), float64(neighbor))
+
+	type obj struct {
+		ID     int64            `json:"id"`
+		Other  int64            `json:"other"`
+		Nested map[string]int64 `json:"nested"`
+		IDs    []int64          `json:"ids"`
+		Deep   []map[string]any `json:"deep"`
+	}
+	symbols := obj{
+		ID:     id,
+		Other:  neighbor,
+		Nested: map[string]int64{"id": id},
+		IDs:    []int64{id},
+		Deep:   []map[string]any{{"ids": []int64{id}}},
+	}
+	out, err := Normalize(symbols)
+	assert.NoError(err)
+	assert.Equal(map[string]any{
+		"id":     int64(id),
+		"other":  int64(neighbor),
+		"nested": map[string]any{"id": int64(id)},
+		"ids":    []any{int64(id)},
+		"deep":   []any{map[string]any{"ids": []any{int64(id)}}},
+	}, out)
+
+	cases := []evalCase{
+		{"id==856049323422744577", true},
+		{"id==856049323422744578", false},
+		{"id==other", false},
+		{"id<other", true},
+		{"nested.id==856049323422744577", true},
+		{"nested.id==856049323422744578", false},
+		{"ids.856049323422744577", true},
+		{"ids.856049323422744578", false},
+	}
+	checkEval(t, symbols, cases)
+
+	// The caller decoded with UseNumber: with and without the round trip.
+	decoded := map[string]any{
+		"id":     json.Number("856049323422744577"),
+		"other":  json.Number("856049323422744578"),
+		"nested": map[string]any{"id": json.Number("856049323422744577")},
+		"ids":    []any{json.Number("856049323422744577")},
+	}
+	assert.True(isNormalized(decoded))
+	checkEval(t, decoded, cases)
+	decoded["n"] = 5
+	assert.False(isNormalized(decoded))
+	checkEval(t, decoded, cases)
+}
+
+// A number beyond the range of a float64 keeps its literal. It is not empty, but it is not equal to, less than
+// or greater than any other value.
+func TestNormalize_BeyondFloat64(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	huge := new(big.Int).Exp(big.NewInt(10), big.NewInt(400), nil)
+	out, err := Normalize(map[string]any{
+		"big":  huge,
+		"num":  json.Number("1e400"),
+		"list": []json.Number{"-1e400", "2e400"}, // Two, to detect a literal that shares the decoder's buffer
+	})
+	assert.NoError(err)
+	assert.Equal(map[string]any{
+		"big":  jsontext.Value(huge.String()),
+		"num":  jsontext.Value("1e400"),
+		"list": []any{jsontext.Value("-1e400"), jsontext.Value("2e400")},
+	}, out)
+	assert.True(isNormalized(out))
+
+	cases := []evalCase{
+		{"x", true},
+		{"!x", false},
+		{"x!=5", true},
+		{"x==5", false},
+		{"x>5", false},
+		{"x<5", false},
+		{"x==x", false},
+	}
+	checkEval(t, map[string]any{"x": huge}, cases)
+	checkEval(t, map[string]any{"x": json.Number("1e400")}, cases)
+	checkEval(t, map[string]any{"x": jsontext.Value("1e400")}, cases)
+}
+
+func TestNormalize_RawValues(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	symbols := map[string]any{
+		"f":      jsontext.Value("3.0"),
+		"n":      jsontext.Value(" 5 "),
+		"nested": jsontext.Value(`{"a":1}`),
+		"roles":  json.RawMessage(`["admin"]`),
+	}
+	out, err := Normalize(symbols)
+	assert.NoError(err)
+	assert.Equal(map[string]any{
+		"f":      float64(3),
+		"n":      int64(5),
+		"nested": map[string]any{"a": int64(1)},
+		"roles":  []any{"admin"},
+	}, out)
+	checkEval(t, symbols, []evalCase{
+		{"f==3", true}, {"f==3.0", true}, {"n==5", true}, {"nested.a==1", true}, {"roles.admin", true},
+	})
+
+	// A map of nothing but raw numbers
+	checkEval(t, map[string]any{"f": jsontext.Value("3.0"), "z": jsontext.Value("0")}, []evalCase{
+		{"f==3", true}, {"f>2.5", true}, {"f", true}, {"z", false},
+	})
+
+	// Duplicate names are ambiguous.
+	_, err = Eval("nested.a==2", map[string]any{"nested": jsontext.Value(`{"a":1,"a":2}`)})
+	assert.Error(err)
+}
+
+func TestDuration(t *testing.T) {
+	t.Parallel()
+
+	type obj struct {
+		Timeout time.Duration         `json:"timeout"`
+		Max     time.Duration         `json:"max"`
+		Ptr     *time.Duration        `json:"ptr"`
+		ByDur   map[time.Duration]int `json:"byDur"`
+		List    []time.Duration       `json:"list"`
+	}
+	d := time.Second
+	checkEval(t, obj{
+		Timeout: 2 * time.Minute,
+		Max:     math.MaxInt64,
+		Ptr:     &d,
+		ByDur:   map[time.Duration]int{5: 7},
+		List:    []time.Duration{time.Second},
+	}, []evalCase{
+		{"timeout>60000000000", true},
+		{"timeout==120000000000", true},
+		{"timeout>'1m'", false},
+		{"max==9223372036854775807", true},
+		{"max==9223372036854775806", false},
+		{"ptr==1000000000", true},
+		{"byDur.5==7", true},
+		{"list.1000000000", true},
+	})
+}
+
+func TestEmptyListsAndObjects(t *testing.T) {
+	t.Parallel()
+
+	type obj struct {
+		NilSlice   []string          `json:"nilSlice"`
+		EmptySlice []string          `json:"emptySlice"`
+		NilMap     map[string]string `json:"nilMap"`
+		EmptyMap   map[string]string `json:"emptyMap"`
+		EmptyObj   struct{}          `json:"emptyObj"`
+		NilPtr     *struct{}         `json:"nilPtr"`
+		Slice      []string          `json:"slice"`
+		Map        map[string]string `json:"map"`
+	}
+	cases := []evalCase{
+		{"slice", true}, {"!slice", false},
+		{"map", true}, {"!map", false},
+		{"nilPtr", false}, {"nilPtr==nil", true},
+	}
+	for _, name := range []string{"nilSlice", "emptySlice", "nilMap", "emptyMap", "emptyObj"} {
+		cases = append(cases,
+			evalCase{name, false},
+			evalCase{"!" + name, true},
+			evalCase{name + "==nil", false}, // Empty, which is not nil
+			evalCase{name + "!=nil", true},
+		)
+	}
+	checkEval(t, obj{
+		EmptySlice: []string{},
+		EmptyMap:   map[string]string{},
+		Slice:      []string{""},
+		Map:        map[string]string{"a": ""},
+	}, cases)
+
+	// As a map of any
+	checkEval(t, map[string]any{
+		"nilSlice": []any(nil), "emptySlice": []any{}, "nilMap": map[string]any(nil), "emptyMap": map[string]any{},
+	}, []evalCase{
+		{"nilSlice", false}, {"emptySlice", false}, {"nilMap", false}, {"emptyMap", false},
+		{"!nilSlice", true}, {"!emptySlice", true}, {"!nilMap", true}, {"!emptyMap", true},
+	})
+}
+
+// An unrelated symbol that forces the round trip does not change the value of an expression.
+func TestEval_UnrelatedSymbol(t *testing.T) {
+	t.Parallel()
+
+	symbols := map[string]any{
+		"ids": []any{jsontext.Value("3.0"), jsontext.Value("1e2"), jsontext.Value("1e400"), 2.0},
+		"l1":  []any(nil), "l2": []any(nil),
+		"m1": map[string]any(nil), "m2": map[string]any(nil),
+	}
+	cases := []evalCase{
+		{"ids.3", true}, {"ids.100", true}, {"ids.1e400", true}, {"ids.2", true}, {"ids.4", false},
+		// Lists and objects do not compare, not even empty ones
+		{"l1==l2", false}, {"l1!=l2", true}, {"m1==m2", false}, {"m1!=m2", true},
+		{"l1==nil", false}, {"m1==nil", false}, {"l1", false}, {"m1", false},
+	}
+	checkEval(t, symbols, cases)
+	for name, symbol := range symbols { // Each on its own, so that no other symbol forces the round trip
+		for _, tc := range cases {
+			if strings.HasPrefix(tc.expr, name) && !strings.Contains(tc.expr, "2") {
+				checkEval(t, map[string]any{name: symbol}, []evalCase{tc})
+			}
+		}
+	}
+	checkEval(t, map[string]any{"l1": []any(nil), "l2": []any(nil)}, []evalCase{{"l1==l2", false}})
+	checkEval(t, map[string]any{"m1": map[string]any(nil), "m2": map[string]any(nil)}, []evalCase{{"m1==m2", false}})
+	symbols["unrelated"] = 5
+	checkEval(t, symbols, cases)
+}
+
+// A nil collection in a normalized map evaluates as an empty one, without a round trip.
+func TestEval_NilCollections(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	// The round trip would rewrite 3.0 as 3.
+	ids := []any{json.Number("3.0")}
+	for _, extra := range []any{nil, []any(nil), []any{}, map[string]any(nil), map[string]any{}} {
+		checkEval(t, map[string]any{"ids": ids, "extra": extra}, []evalCase{{"ids.3.0", true}, {"extra", false}})
+	}
+
+	// "a-b" is not a valid identifier, so it is an error unless it names a symbol.
+	for _, v := range []any{[]any(nil), []any{}, map[string]any(nil), map[string]any{}, []string(nil), []string{}} {
+		checkEval(t, map[string]any{"a": v, "b": v, "a-b": v}, []evalCase{
+			{"a", false}, {"!a", true}, {"a==b", false}, {"a!=b", true}, {"a==nil", false}, {"a-b", false},
+		})
+	}
+
+	// Neither does whitespace around a number that keeps its literal force the round trip.
+	for _, literal := range []string{"1e400", " 1e400", "1e400\n"} {
+		symbols := map[string]any{"ids": ids, "huge": []any{jsontext.Value(literal)}}
+		cases := []evalCase{{"ids.3.0", true}, {"ids.3", false}, {"huge.1e400", true}}
+		checkEval(t, symbols, cases)
+	}
+
+	// The result of Normalize is normalized.
+	for _, symbols := range []any{nil, map[string]any(nil), map[string]string(nil), map[string][]int{"a": nil}} {
+		out, err := Normalize(symbols)
+		assert.NoError(err)
+		assert.True(isNormalized(out))
+		again, err := Normalize(out)
+		assert.NoError(err)
+		assert.Equal(out, again)
+		assert.Equal(out == nil, again == nil)
+	}
+}
+
+func TestOmitEmpty(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	type obj struct {
+		N int            `json:"n,omitempty"`
+		F bool           `json:"f,omitempty"`
+		S string         `json:"s,omitempty"`
+		P *int           `json:"p,omitempty"`
+		L []int          `json:"l,omitempty"`
+		M map[string]int `json:"m,omitempty"`
+		E struct{}       `json:"e,omitempty"`
+		Z int            `json:"z,omitzero"`
+	}
+	out, err := Normalize(obj{L: []int{}, M: map[string]int{}})
+	assert.NoError(err)
+	assert.Equal(map[string]any{"n": int64(0), "f": false}, out)
+
+	checkEval(t, obj{}, []evalCase{
+		{"n==0", true}, {"f==false", true}, {"n", false}, {"f", false},
+		{"s==''", false}, {"l==nil", true}, {"z==0", false},
+	})
+}
+
+func TestByteArray(t *testing.T) {
+	t.Parallel()
+
+	checkEval(t, map[string]any{"h": [3]byte{1, 2, 3}}, []evalCase{
+		{"h=='AQID'", true}, {"h.1", false},
+	})
+	checkEval(t, map[string]any{"data": []byte(nil)}, []evalCase{
+		{"data==''", true}, {"data", false}, {"!data", true},
+	})
+}
+
+type pointerMarshaler struct{ s string }
+
+func (p *pointerMarshaler) MarshalJSON() ([]byte, error) {
+	return []byte(`"` + p.s + `"`), nil
+}
+
+// A MarshalJSON on a pointer receiver applies to a value too.
+func TestPointerReceiverMarshaler(t *testing.T) {
+	t.Parallel()
+
+	checkEval(t, map[string]any{"p": pointerMarshaler{s: "custom"}}, []evalCase{{"p=='custom'", true}})
+}
+
+func TestUnencodableSymbols(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	type unexported struct{ x int }
+	type obj struct {
+		S string `json:"s"`
+	}
+	type quotedBool struct {
+		B bool `json:"b,string"`
+	}
+	for _, symbols := range []any{
+		obj{S: "a\xff"},
+		map[string]string{"s": "a\xff"},
+		map[string]string{"a\xff": "s"},
+		map[string]any{"s": "a\xff", "n": 5},
+		map[string]any{"s": unexported{x: 1}},
+		quotedBool{B: true},
+		map[string]any{"s": func() {}},
+		map[string]any{"s": math.NaN(), "n": 5},
+	} {
+		_, err := Normalize(symbols)
+		assert.Error(err, "%#v", symbols)
+		v, err := Eval("true", symbols)
+		assert.Error(err, "%#v", symbols)
+		assert.False(v)
+	}
+
+	// The strings of an already normalized map are not checked.
+	checkEval(t, map[string]any{"s": "a\xff"}, []evalCase{{"s", true}})
+}
+
+func TestNilSymbols(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	type obj struct{ A int }
+	for _, symbols := range []any{nil, (*obj)(nil), map[string]any(nil), map[string]string(nil)} {
+		checkEval(t, symbols, []evalCase{
+			{"true", true}, {"roles.admin", false}, {"!roles.admin", true}, {"level>=5 || iss=='x'", false},
+		})
+	}
+	assert.NoError(Validate("iss=='x' && (roles.admin || level>=5) && !guest"))
+	assert.Error(Validate("level>="))
+	_, err := Eval("level>=", nil)
+	assert.Error(err)
 }
 
 // Compares an already-normalized map (fast path) against the equivalent struct (forces the round trip).
