@@ -2,6 +2,8 @@ module github.com/microbus-io/boolexp
 
 go 1.27.3
 
+retract v1.6.0 // Unknown and Expr.Symbols were withdrawn
+
 tool github.com/microbus-io/copyrighter
 
 require (

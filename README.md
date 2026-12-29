@@ -80,27 +80,6 @@ Quote a name in an expression only if it is a string: `roles->admin` looks for t
 
 Two symbols that are both missing, either absent or `null`, do not compare: `a==b` is false, and so are `a!=b` and `a<=b`. The negation `!(a==b)` is therefore true. An expression that matches one symbol with another, such as `tid==order.tid`, is therefore not true for lack of both. Compare with the literal `nil` to check for a missing symbol.
 
-## Unknown Symbols
-
-Not all symbols may be known at first. Set one that is not to `boolexp.Unknown`, which stands for any value, to find out whether the expression could still be true:
-
-```go
-expr, err := boolexp.Parse("roles->'admin' || tid==in.tid")
-
-canPass, err := expr.Eval(map[string]any{
-    "tid": "acme",
-    "in":  boolexp.Unknown,
-}) // true, since it depends on in.tid
-```
-
-- If the result is false, no value of the symbol makes the expression true. Without a `tid`, the expression above is false
-- If it is true, evaluate the expression again once the symbol is known
-- All that is under the symbol, such as `in.tid`, is unknown too
-- Each comparison is evaluated on its own, so `in.x==1 && in.x==2` is true, though no value fits both
-- `Unknown` must be a value in a `map[string]any` or a `[]any`
-
-`expr.Symbols()` lists the symbols that an expression refers to: `roles`, `tid` and `in.tid` for the one above.
-
 ## Values
 
 Symbols other than plain strings, `float64` numbers, booleans, `map[string]any` and `[]any` are encoded to JSON and decoded again with the defaults of `encoding/json/v2`, which determine what an expression sees:

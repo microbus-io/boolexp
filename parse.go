@@ -288,49 +288,6 @@ func (p *parser) parsePath() (*node, error) {
 	return &node{op: opPath, path: path}, nil
 }
 
-// pathText writes a path as parsePath reads it, with dots where it can.
-func pathText(path []segment) string {
-	var sb strings.Builder
-	for i, seg := range path {
-		if seg.kind == segmentIndex {
-			sb.WriteString("[")
-			sb.WriteString(strconv.Itoa(seg.index))
-			sb.WriteString("]")
-			continue
-		}
-		isDotted := seg.key != ""
-		for j := range len(seg.key) {
-			isDotted = isDotted && isWord(seg.key[j])
-		}
-		if i == 0 && len(path) == 1 && (seg.key == "true" || seg.key == "false" || seg.key == "nil") {
-			isDotted = false // It would be the constant
-		}
-		if i == 0 && isDotted && isDigit(seg.key[0]) {
-			isDotted = false // It could be a number, also together with the next key, as in 1.5
-		}
-		if isDotted {
-			if i > 0 {
-				sb.WriteByte('.')
-			}
-			sb.WriteString(seg.key)
-			continue
-		}
-		quote := "'"
-		for _, q := range []string{"'", `"`, "`"} {
-			if !strings.Contains(seg.key, q) { // One of them is not in the key, which was read from a string in it
-				quote = q
-				break
-			}
-		}
-		sb.WriteString("[")
-		sb.WriteString(quote)
-		sb.WriteString(seg.key)
-		sb.WriteString(quote)
-		sb.WriteString("]")
-	}
-	return sb.String()
-}
-
 // parseBrackets parses the key or the position in a path, such as ['key'] or [0].
 func (p *parser) parseBrackets() (seg segment, err error) {
 	p.i++

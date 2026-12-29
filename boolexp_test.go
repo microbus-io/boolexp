@@ -1059,6 +1059,21 @@ func TestNormalize_SharedError(t *testing.T) {
 	assert.Equal(jsontext.Pointer("/original"), syntactic.JSONPointer)
 }
 
+// TestMissingSymbols checks that two symbols that are missing do not compare.
+func TestMissingSymbols(t *testing.T) {
+	t.Parallel()
+	checkEval(t, map[string]any{"a": 1, "null": nil, "obj": map[string]any{}}, []evalCase{
+		{"x==y", false}, {"x!=y", false}, {"x<=y", false}, {"x>=y", false}, {"x==x", false}, {"x==null", false}, {"obj.x==obj.y", false},
+		{"!(x==y)", true},
+		{"a==y", false}, {"a!=y", true},
+		{"x==nil", true}, {"null==nil", true}, {"nil==nil", true}, {"x!=nil", false}, {"a==a", true},
+	})
+	// The len of a value that has no length is nil, but the symbol is not missing
+	checkEval(t, map[string]any{"a": "hello", "b": 5}, []evalCase{
+		{"len(a)==len(b)", true}, {"len(a)<=len(b)", true}, {"len(a)!=len(b)", false}, {"len(a)==nil", true}, {"len(a)==x", true},
+	})
+}
+
 func TestNilSymbols(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
