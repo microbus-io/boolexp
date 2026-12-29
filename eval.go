@@ -19,6 +19,7 @@ package boolexp
 import (
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -85,37 +86,89 @@ const (
 	segmentIndex                    // x[0]
 )
 
-// test evaluates the node as a condition: a value that is not a boolean is true if it is not empty.
-func (n *node) test(symbols map[string]any) (bool, error) {
-	for {
-		switch n.op {
-		case opOr:
-			b, err := n.left.test(symbols)
-			if err != nil || b {
-				return b, err
-			}
-			n = n.right
-		case opAnd:
-			b, err := n.left.test(symbols)
-			if err != nil || !b {
-				return false, err
-			}
-			n = n.right
-		case opNot:
-			b, err := n.left.test(symbols)
-			return err == nil && !b, err
-		case opTruth:
-			n = n.left
-		case opLiteral, opPath, opLen:
-			v, err := n.eval(symbols)
-			return err == nil && !empty(v), err
-		default:
-			return n.compare(symbols)
+// outcome is the set of the possible results of a condition. It has more than one only if the condition depends on a
+// value that is Unknown. An outcome comes with an error if the condition can fail too, and is none if it can only fail.
+type outcome int
+
+const (
+	none   outcome = 0
+	never  outcome = 1              // False
+	always outcome = 2              // True
+	either outcome = never | always // True or false, depending on what Unknown stands for
+)
+
+// outcomeOf returns the outcome of a condition that does not depend on an unknown value.
+func outcomeOf(b bool) outcome {
+	if b {
+		return always
+	}
+	return never
+}
+
+// test evaluates the node as a condition: a value that is not a boolean is true if it is not empty. It visits each node
+// once, since evaluating a nested condition more than once would take a time that is exponential in the nesting.
+// The outcome is valid also if there is an error.
+func (n *node) test(symbols map[string]any) (outcome, error) {
+	switch n.op {
+	case opOr, opAnd:
+		return n.testChain(symbols)
+	case opNot:
+		o, err := n.left.test(symbols)
+		opposite := none
+		if o&never != 0 {
+			opposite |= always
 		}
+		if o&always != 0 {
+			opposite |= never
+		}
+		return opposite, err
+	case opTruth:
+		return n.left.test(symbols)
+	case opLiteral, opPath, opLen:
+		v, err := n.eval(symbols)
+		if err != nil {
+			return none, err
+		}
+		if isUnknown(v) {
+			return either, nil
+		}
+		return outcomeOf(!empty(v)), nil
+	default:
+		return n.compare(symbols)
 	}
 }
 
-// eval evaluates the node as an operand.
+// testChain evaluates conditions joined by || or by &&. It loops along the chain, which leans to the right.
+func (n *node) testChain(symbols map[string]any) (outcome, error) {
+	op := n.op
+	decisive, neutral := always, never // One true operand makes an || true
+	if op == opAnd {
+		decisive, neutral = never, always
+	}
+	result := none
+	var firstErr error
+	for {
+		operand, isLast := n, n.op != op
+		if !isLast {
+			operand = n.left
+		}
+		o, err := operand.test(symbols)
+		if firstErr == nil {
+			firstErr = err
+		}
+		result |= o & decisive
+		if o&neutral == 0 {
+			return result, firstErr // The operands after this one are not evaluated
+		}
+		if isLast {
+			return result | neutral, firstErr
+		}
+		n = n.right
+	}
+}
+
+// eval evaluates the node as an operand. If there is an error, the value is nil if the node can only fail, and otherwise
+// what it is when it does not.
 func (n *node) eval(symbols map[string]any) (any, error) {
 	switch n.op {
 	case opLiteral:
@@ -126,6 +179,8 @@ func (n *node) eval(symbols map[string]any) (any, error) {
 		switch v := lookup(symbols, n.path).(type) {
 		case nil:
 			return 0.0, nil
+		case unknown:
+			return v, nil
 		case []any:
 			return float64(len(v)), nil
 		case map[string]any:
@@ -134,76 +189,128 @@ func (n *node) eval(symbols map[string]any) (any, error) {
 			return nil, nil
 		}
 	default:
-		return n.test(symbols)
+		// A condition in parentheses
+		o, err := n.test(symbols)
+		switch o {
+		case none:
+			return nil, err
+		case either:
+			return Unknown, err
+		default:
+			return o == always, err
+		}
 	}
 }
 
 // compare evaluates a binary operator other than && and ||.
-func (n *node) compare(symbols map[string]any) (bool, error) {
-	x, err := n.left.eval(symbols)
-	if err != nil {
-		return false, err
+func (n *node) compare(symbols map[string]any) (outcome, error) {
+	x, xErr := n.left.eval(symbols)
+	if xErr != nil && x == nil {
+		return none, xErr
 	}
-	y, err := n.right.eval(symbols)
-	if err != nil {
-		return false, err
+	y, yErr := n.right.eval(symbols)
+	if yErr != nil && y == nil {
+		if xErr != nil {
+			return none, xErr
+		}
+		return none, yErr
+	}
+	o, err := n.compareValues(x, y)
+	if xErr != nil {
+		return o, xErr
+	}
+	if yErr != nil {
+		return o, yErr
+	}
+	return o, err
+}
+
+// compareValues evaluates a binary operator other than && and || on the values of its operands.
+func (n *node) compareValues(x any, y any) (outcome, error) {
+	if n.op == opContains {
+		// Only the literal nil finds a null
+		return contains(x, y, y == nil && n.right.op != opLiteral), nil
+	}
+	// The len of a value that has no length is nil too, but is not a missing symbol
+	xMissing := x == nil && n.left.op == opPath
+	yMissing := y == nil && n.right.op == opPath
+	if xMissing && yMissing {
+		return never, nil // Two symbols that are missing do not compare
+	}
+	if isUnknown(x) || isUnknown(y) {
+		if n.op != opNE && (xMissing && n.right.op != opLen || yMissing && n.left.op != opLen) {
+			return never, nil // No value compares with a missing one, other than that they are not equal. A len can be nil.
+		}
+		return either, nil
 	}
 	switch n.op {
 	case opEQ:
-		return eq(x, y), nil
+		return outcomeOf(eq(x, y)), nil
 	case opNE:
-		return !eq(x, y), nil
+		return outcomeOf(!eq(x, y)), nil
 	case opLE:
-		return eq(x, y) || lt(x, y), nil
+		return outcomeOf(eq(x, y) || lt(x, y)), nil
 	case opGE:
-		return eq(x, y) || lt(y, x), nil
+		return outcomeOf(eq(x, y) || lt(y, x)), nil
 	case opLT:
-		return lt(x, y), nil
+		return outcomeOf(lt(x, y)), nil
 	case opGT:
-		return lt(y, x), nil
+		return outcomeOf(lt(y, x)), nil
 	case opMatch, opNotMatch:
 		xs, ok := x.(string)
 		if !ok {
-			return false, nil
+			return never, nil
 		}
 		ys, ok := y.(string)
 		if !ok {
-			return false, nil
+			return never, nil
 		}
 		re := n.re
 		if re == nil {
+			var err error
 			re, err = regexp.Compile(ys)
 			if err != nil {
-				return false, errors.New("invalid regexp '%s'", ys)
+				return none, errors.New("invalid regexp '%s'", ys)
 			}
 		}
-		return re.MatchString(xs) == (n.op == opMatch), nil
-	case opContains:
-		list, ok := x.([]any)
-		if !ok {
-			return false, nil
-		}
-		if y == nil && n.right.op != opLiteral {
-			return false, nil // An absent symbol is in no list. Only the literal nil finds a null.
-		}
-		for _, e := range list {
-			if eq(e, y) {
-				return true, nil
-			}
-		}
-		return false, nil
+		return outcomeOf(re.MatchString(xs) == (n.op == opMatch)), nil
 	default:
-		return false, errors.New("unknown operator %d", int(n.op))
+		return none, errors.New("unknown operator %d", int(n.op))
 	}
 }
 
+// contains evaluates whether the list x has an element that is equal to y.
+func contains(x any, y any, yMissing bool) outcome {
+	if yMissing {
+		return never // A missing symbol is in no list
+	}
+	if isUnknown(x) {
+		return either
+	}
+	list, ok := x.([]any)
+	if !ok {
+		return never
+	}
+	result := never
+	for _, e := range list {
+		if isUnknown(e) || isUnknown(y) {
+			result = either
+		} else if eq(e, y) {
+			return always
+		}
+	}
+	return result
+}
+
 // lookup returns the value at a path in normalized symbols, or nil if there is none. A dotted key on a list tests
-// whether the list contains it, and is true or nil.
+// whether the list contains it, and is true or nil. Anything under Unknown is Unknown too.
 func lookup(symbols map[string]any, path []segment) any {
 	var v any = symbols
 	for i := range path {
 		seg := &path[i]
 		switch vv := v.(type) {
+		case unknown:
+			return vv
 		case map[string]any:
 			if seg.kind == segmentIndex {
 				return nil
@@ -215,6 +322,8 @@ func lookup(symbols map[string]any, path []segment) any {
 				v = vv[seg.index]
 			case seg.kind == segmentDot && seg.rest != "" && containsText(vv, seg.rest):
 				return true
+			case seg.kind == segmentDot && slices.ContainsFunc(vv, isUnknown):
+				return Unknown
 			default:
 				return nil
 			}

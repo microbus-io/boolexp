@@ -37,6 +37,31 @@ const maxNesting = 1024
 
 var errNesting = stderrors.New("symbols are nested too deep, or contain themselves")
 
+// unknown is the type of [Unknown].
+type unknown struct{}
+
+// MarshalJSONTo fails, since Unknown would lose its meaning in JSON.
+func (unknown) MarshalJSONTo(*jsontext.Encoder) error {
+	return stderrors.New("Unknown can only be a value in a map[string]any or a []any")
+}
+
+// Unknown stands for a value that is not known yet. It is not nil, nor a missing symbol. Set it in place of a symbol to
+// find out from [Expr.Eval] whether the expression could be true: if Eval returns false, no value of the symbol makes it
+// true. All that is under the symbol is unknown too.
+//
+// It does not equal a symbol that is missing: tid==in.tid is false if in is Unknown and there is no tid.
+//
+// Each comparison is evaluated on its own, so x==1 && x==2 is true if x is Unknown, though no value fits both.
+//
+// It must be a value in a map[string]any or a []any, and not in a struct or a map of another type.
+var Unknown any = unknown{}
+
+// isUnknown indicates if a value is Unknown.
+func isUnknown(v any) bool {
+	_, ok := v.(unknown)
+	return ok
+}
+
 // Expr is a parsed boolean expression. It is immutable, and safe for concurrent use.
 type Expr struct {
 	text string
@@ -57,13 +82,45 @@ func Parse(boolExp string) (*Expr, error) {
 
 // Eval evaluates the expression against a set of key-value pairs which can be provided as a map or a struct.
 // It returns an error if [Normalize] does, or if a regexp that is read from the symbols is malformed.
+//
+// If a symbol is [Unknown], Eval tells whether the expression could be true.
 func (e *Expr) Eval(symbols any) (bool, error) {
 	normalized, err := Normalize(symbols)
 	if err != nil {
 		return false, errors.Trace(err)
 	}
-	b, err := e.root.test(normalized)
-	return b, errors.Trace(err)
+	result, err := e.root.test(normalized)
+	if result&always != 0 {
+		return true, nil // Even if it fails for other values of an unknown
+	}
+	return false, errors.Trace(err)
+}
+
+// Symbols returns the paths of the symbols that the expression refers to, each once, in the order in which they first
+// appear. Each is written with dots where it can be, so that tags['color'] is tags.color, and as in tags['a b'], list[0]
+// or ['5'] where not. The symbols of roles->'admin' || tid==in.tid are roles, tid and in.tid.
+//
+// roles['admin'] and roles.admin are listed as one symbol, though only the latter tests whether a list contains admin.
+func (e *Expr) Symbols() []string {
+	var symbols []string
+	seen := map[string]bool{}
+	var walk func(n *node)
+	walk = func(n *node) {
+		if n == nil {
+			return
+		}
+		walk(n.left)
+		if n.op == opPath || n.op == opLen {
+			text := pathText(n.path)
+			if !seen[text] {
+				seen[text] = true
+				symbols = append(symbols, text)
+			}
+		}
+		walk(n.right)
+	}
+	walk(e.root)
+	return symbols
 }
 
 // String returns the text that the expression was parsed from.
@@ -223,7 +280,7 @@ func isNormalized(v any) bool {
 // isNormalizedAt is isNormalized for a value that is within depth maps and lists. It is false past maxNesting.
 func isNormalizedAt(v any, depth int) bool {
 	switch vv := v.(type) {
-	case nil, bool, string, float64:
+	case nil, bool, string, float64, unknown:
 		return true
 	case map[string]any:
 		if depth >= maxNesting {
